@@ -60,7 +60,7 @@ impl TestFragmentBuilder {
 impl FragmentBuilder for TestFragmentBuilder {
     fn export(&self) -> String {
         let result = format!(
-            include_str!("../shaders/normal.glsl"),
+            include_str!("../shaders/depth.glsl"),
             material_list_definition = self.material_list_def(),
             scene_objects_function_definition = self.scene_objects_function_def(),
             scene_unified_sdf = self.scene.get_global_sdf(),

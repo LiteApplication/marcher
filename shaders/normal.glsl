@@ -6,7 +6,7 @@
 // Also it requires double curly brackets for templates reasons
 // =========================================================================
 
-#define MAX_STEPS 1000
+#define MAX_STEPS 30
 #define MAX_DIST 30.0
 #define SURF_DIST (1.0/256.0)
 #define SURF_DIST_TOLERENCE 1.01
@@ -137,7 +137,7 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
         total_dist += dist;
 
         if (total_dist >= MAX_DIST) {{
-            break;
+            return vec3(1.0,1.0,1.0);
         }}
     }}
 
