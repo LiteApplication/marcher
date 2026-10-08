@@ -22,17 +22,21 @@ fn main() {
 
     materials.add_material(
         "colored_thingy".to_string(),
-        PresetSurface::from_preset(MaterialPreset::Gold),
+        PresetSurface::from_preset(MaterialPreset::Gold)
+            .with_roughness(0.0)
+            .unwrap(),
     );
     materials.add_material(
         "colored_thingy2".to_string(),
-        PresetSurface::from_preset(MaterialPreset::EmissiveLight),
+        PresetSurface::from_preset(MaterialPreset::Gold)
+            .with_albedo(1.0, 0.5, 0.7)
+            .unwrap(),
     );
 
     materials.add_material(
         "floor".to_string(),
         PresetSurface::from_preset(MaterialPreset::PlasticWhite)
-            .with_roughness(0.0)
+            .with_roughness(0.5)
             .unwrap(),
     );
     materials.add_material(
@@ -44,7 +48,7 @@ fn main() {
 
     scene.add_object(
         Sphere::build(
-            [0.0, 1.0, 2.0],
+            [0.0, 0.0, 2.0],
             1.0,
             materials
                 .get_material(&"colored_thingy".to_string())

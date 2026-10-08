@@ -105,12 +105,11 @@ impl Application {
         fragment_builder: impl FragmentBuilder,
     ) -> anyhow::Result<glium::Program> {
         // Start by loading the shaders' code
-        let vertex_shader_src = fs::read_to_string("shaders/simple/vertex.glsl")
-            .context("could not read the vertex shader file")?;
+        let vertex_shader_src = include_str!("../shaders/vertex.glsl");
 
         let program = glium::Program::from_source(
             display,
-            vertex_shader_src.as_str(),
+            vertex_shader_src,
             &fragment_builder.export(),
             None,
         )

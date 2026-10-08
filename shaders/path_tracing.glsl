@@ -8,10 +8,10 @@
 
 #define MAX_STEPS 100
 #define MAX_DIST 30.0
-#define SURF_DIST (1.0/128.0)
+#define SURF_DIST (1.0/256.0)
 #define SURF_DIST_TOLERENCE 1.01
-#define MAX_REFLECTION 20
-#define NUM_RAYS 10
+#define MAX_REFLECTION 10
+#define NUM_RAYS 2
 #define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
 #define NORMAL_CALCULATION_VECTOR vec2(0.001, 0.0)
 
@@ -257,13 +257,14 @@ vec3 raymarch(vec3 ro, vec3 rd, vec3 bgColor) {{
 void main() {{
     uvec2 pixelCoord = uvec2(gl_FragCoord.xy);
     uint pixelIndex = pixelCoord.x + pixelCoord.y * uint(screen_size.x);
-    rngState = pcgHash(pixelIndex ^ pcgHash(seed_time));
+    rngState = pcgHash(pixelIndex);// ^ pcgHash(seed_time));
 
-    vec3 background_color = vec3(0.0);
+    vec3 background_color = vec3(0.2, 0.3, 0.4)/float(10);
     vec3 total_radiance = vec3(0.0);
 
     for (int s = 0; s < NUM_RAYS; s++) {{
-        vec2 jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
+        //vec2 jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
+        vec2 jitter = vec2(0);
         vec2 uv = ((gl_FragCoord.xy + jitter) - 0.5 * screen_size) / screen_size.y;
 
         vec3 ray_origin = camera_position;
