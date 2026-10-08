@@ -6,18 +6,18 @@
 // Also it requires double curly brackets for templates reasons
 // =========================================================================
 
-#define MAX_STEPS 100
-#define MAX_DIST 30.0
 #define SURF_DIST (1.0/256.0)
 #define SURF_DIST_TOLERENCE 1.01
-#define MAX_REFLECTION 10
-#define NUM_RAYS 2
 #define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
 #define NORMAL_CALCULATION_VECTOR vec2(0.001, 0.0)
 
 // The collisions that can happen
 {object_collision_id_definition}
 
+uniform int max_steps;
+uniform float max_dist;
+uniform int max_reflection;
+uniform int num_rays;
 uniform vec3 camera_position;
 uniform mat3 camera_rotation_mat;
 uniform vec2 screen_size;
@@ -194,12 +194,12 @@ vec3 raymarch(vec3 ro, vec3 rd, vec3 bgColor) {{
     vec3 throughput = vec3(1.0);
     vec3 radiance = vec3(0.0);
 
-    for (int bounce = 0; bounce < MAX_REFLECTION; bounce++) {{
+    for (int bounce = 0; bounce < max_reflection; bounce++) {{
         bool hit = false;
         float total_dist = 0.0;
         CollisionInfo col;
 
-        for (int step = 0; step < MAX_STEPS; step++) {{
+        for (int step = 0; step < max_steps; step++) {{
             vec3 p = ro + rd * total_dist;
             float dist = sdf_scene(p);
 
@@ -212,7 +212,7 @@ vec3 raymarch(vec3 ro, vec3 rd, vec3 bgColor) {{
 
             total_dist += dist;
 
-            if (total_dist >= MAX_DIST) {{
+            if (total_dist >= max_dist) {{
                 break;
             }}
         }}
@@ -262,7 +262,7 @@ void main() {{
     vec3 background_color = vec3(0.2, 0.3, 0.4)/float(10);
     vec3 total_radiance = vec3(0.0);
 
-    for (int s = 0; s < NUM_RAYS; s++) {{
+    for (int s = 0; s < num_rays; s++) {{
         //vec2 jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
         vec2 jitter = vec2(0);
         vec2 uv = ((gl_FragCoord.xy + jitter) - 0.5 * screen_size) / screen_size.y;
@@ -274,7 +274,7 @@ void main() {{
         total_radiance += raymarch(ray_origin, ray_direction, background_color);
     }}
 
-    vec3 col = total_radiance / float(NUM_RAYS);
+    vec3 col = total_radiance / float(num_rays);
 
     // Reinhard tonemapping and gamma correction
     col = col / (col + vec3(1.0));

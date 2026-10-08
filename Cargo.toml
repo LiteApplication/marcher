@@ -5,4 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-glium = "0.36.0"
+glium = "0.35"
+imgui = "0.12"
+imgui-glium-renderer = "0.13"
+imgui-winit-support = "0.13"

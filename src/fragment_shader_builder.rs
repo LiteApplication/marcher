@@ -8,6 +8,11 @@ pub mod scene;
 pub trait FragmentBuilder {
     fn export(&self) -> String;
 
+    /// Every selectable fragment shader, as (name, source)
+    fn export_all(&self) -> Vec<(&'static str, String)> {
+        vec![("default", self.export())]
+    }
+
     fn debug_print(&self) -> () {
         let result = self.export();
         // not going to run this on a 16 bit machine because it probably does not have OpenGL support
@@ -57,16 +62,30 @@ impl TestFragmentBuilder {
     }
 }
 
+macro_rules! fill {
+    ($self:ident, $path:literal) => {
+        format!(
+            include_str!($path),
+            material_list_definition = $self.material_list_def(),
+            scene_objects_function_definition = $self.scene_objects_function_def(),
+            scene_unified_sdf = $self.scene.get_global_sdf(),
+            collision_checks = $self.scene.collision_checks(),
+            object_collision_id_definition = $self.scene.define_collision_ids(&$self.materials)
+        )
+    };
+}
+
 impl FragmentBuilder for TestFragmentBuilder {
     fn export(&self) -> String {
-        let result = format!(
-            include_str!("../shaders/depth.glsl"),
-            material_list_definition = self.material_list_def(),
-            scene_objects_function_definition = self.scene_objects_function_def(),
-            scene_unified_sdf = self.scene.get_global_sdf(),
-            collision_checks = self.scene.collision_checks(),
-            object_collision_id_definition = self.scene.define_collision_ids(&self.materials)
-        );
-        result
+        fill!(self, "../shaders/depth.glsl")
+    }
+
+    fn export_all(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("depth", fill!(self, "../shaders/depth.glsl")),
+            ("normal", fill!(self, "../shaders/normal.glsl")),
+            ("pbr", fill!(self, "../shaders/pbr.glsl")),
+            ("path tracing", fill!(self, "../shaders/path_tracing.glsl")),
+        ]
     }
 }

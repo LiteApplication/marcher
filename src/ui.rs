@@ -1,4 +1,5 @@
 mod camera;
+mod settings;
 
 use super::fragment_shader_builder::FragmentBuilder;
 use std::{collections::HashMap, fs, time::Instant};
@@ -16,15 +17,27 @@ use glium::{
     },
 };
 
-use crate::{graphical_types::Vertex, ui::camera::MovementDirection};
+use crate::{
+    graphical_types::Vertex,
+    ui::{
+        camera::MovementDirection,
+        settings::{Setting, WithSettings, settings_for},
+    },
+};
 
 use anyhow::{Context, Result};
+use imgui_winit_support::{HiDpiMode, WinitPlatform};
 
 pub(crate) struct Application {
     window: Window,
     display: glium::backend::glutin::Display<WindowSurface>,
 
-    shader: glium::Program,
+    shaders: Vec<(&'static str, glium::Program, Vec<Setting>)>,
+    current_shader: usize,
+    imgui: imgui::Context,
+    platform: WinitPlatform,
+    renderer: imgui_glium_renderer::Renderer,
+    show_ui: bool,
     vertex_buffer: VertexBuffer<Vertex>,
     pressed_keys: HashMap<KeyCode, bool>,
     camera: camera::Camera,
@@ -50,15 +63,27 @@ impl Application {
 
         let vertex_buffer = Self::create_fragment_display(&display)
             .context("could not create the fragment display")?;
-        let shader = Self::init_shader(&display, fragment_builder)
-            .context("could not initialize the shader")?;
+        let shaders = Self::init_shaders(&display, fragment_builder)
+            .context("could not initialize the shaders")?;
+
+        let mut imgui = imgui::Context::create();
+        imgui.set_ini_filename(None);
+        let mut platform = WinitPlatform::new(&mut imgui);
+        platform.attach_window(imgui.io_mut(), &window, HiDpiMode::Default);
+        let renderer = imgui_glium_renderer::Renderer::new(&mut imgui, &display)
+            .context("could not create the imgui renderer")?;
         let camera = camera::Camera::new();
 
         Ok(Application {
             window,
             display,
             vertex_buffer,
-            shader,
+            shaders,
+            current_shader: 0,
+            imgui,
+            platform,
+            renderer,
+            show_ui: false,
             pressed_keys: HashMap::new(),
             camera,
             last_cursor_position: PhysicalPosition { x: 0.0, y: 0.0 },
@@ -100,22 +125,40 @@ impl Application {
         Ok(vertex_buffer)
     }
 
-    fn init_shader(
+    fn init_shaders(
         display: &glium::backend::glutin::Display<WindowSurface>,
         fragment_builder: impl FragmentBuilder,
-    ) -> anyhow::Result<glium::Program> {
+    ) -> anyhow::Result<Vec<(&'static str, glium::Program, Vec<Setting>)>> {
         // Start by loading the shaders' code
         let vertex_shader_src = include_str!("../shaders/vertex.glsl");
 
-        let program = glium::Program::from_source(
-            display,
-            vertex_shader_src,
-            &fragment_builder.export(),
-            None,
-        )
-        .context("could not compile shaders")?;
+        fragment_builder
+            .export_all()
+            .into_iter()
+            .map(|(name, fragment_src)| {
+                let program =
+                    glium::Program::from_source(display, vertex_shader_src, &fragment_src, None)
+                        .with_context(|| format!("could not compile the {name} shader"))?;
+                Ok((name, program, settings_for(name)))
+            })
+            .collect()
+    }
 
-        Ok(program)
+    /// Releases the cursor and shows the menu, or goes back to camera control
+    fn toggle_ui(&mut self) {
+        self.show_ui = !self.show_ui;
+        if self.show_ui {
+            let _ = self.window.set_cursor_grab(window::CursorGrabMode::None);
+        } else {
+            let _ = self
+                .window
+                .set_cursor_grab(window::CursorGrabMode::Locked)
+                .or_else(|_| {
+                    self.window
+                        .set_cursor_grab(window::CursorGrabMode::Confined)
+                });
+        }
+        self.window.set_cursor_visible(self.show_ui);
     }
 
     fn redraw(&mut self) {
@@ -149,22 +192,49 @@ impl Application {
         let (width, height) = frame.get_dimensions();
         let screen_size: [f32; 2] = [width as f32, height as f32]; // This will be sent over to the GPU
 
+        let (_, program, settings) = &self.shaders[self.current_shader];
         frame.clear_color(0.0, 0.0, 0.0, 1.0);
         frame
             .draw(
                 &self.vertex_buffer,
                 glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList),
-                &self.shader,
-                &uniform! {
+                program,
+                &WithSettings {
+                    base: uniform! {
                     screen_size: screen_size,
                     camera_position: self.camera.get_position(),
                     camera_rotation_mat: self.camera.get_rotation_matrix(),
                     seed_time: self.start_time.elapsed().as_millis() as u32 // i don't care if it wraps around
+                    },
+                    settings,
                 },
                 &Default::default(),
             )
             .context("unable to draw the frame")
             .unwrap();
+
+        if self.show_ui {
+            self.platform
+                .prepare_frame(self.imgui.io_mut(), &self.window)
+                .expect("imgui frame preparation");
+            let ui = self.imgui.frame();
+            ui.window("Renderer").always_auto_resize(true).build(|| {
+                let names: Vec<_> = self.shaders.iter().map(|(name, ..)| *name).collect();
+                ui.combo_simple_string("Fragment shader", &mut self.current_shader, &names);
+                ui.separator();
+                for setting in &mut self.shaders[self.current_shader].2 {
+                    setting.draw(ui);
+                }
+            });
+            self.platform.prepare_render(ui, &self.window);
+            let draw_data = self.imgui.render();
+            // imgui 0.12 builds a slice from a null pointer when there is nothing to draw
+            if draw_data.draw_lists_count() > 0 {
+                self.renderer
+                    .render(&mut frame, draw_data)
+                    .expect("imgui rendering");
+            }
+        }
 
         frame.finish().unwrap();
     }
@@ -186,7 +256,7 @@ impl ApplicationHandler for Application {
         event: glium::winit::event::DeviceEvent,
     ) {
         match event {
-            DeviceEvent::MouseMotion { delta } => {
+            DeviceEvent::MouseMotion { delta } if !self.show_ui => {
                 let (d_x, d_y) = delta;
                 self.camera.mouse_moved(d_x as f32, d_y as f32);
             }
@@ -197,9 +267,17 @@ impl ApplicationHandler for Application {
     fn window_event(
         &mut self,
         event_loop: &glium::winit::event_loop::ActiveEventLoop,
-        _window_id: glium::winit::window::WindowId,
+        window_id: glium::winit::window::WindowId,
         event: WindowEvent,
     ) {
+        self.platform.handle_event::<()>(
+            self.imgui.io_mut(),
+            &self.window,
+            &glium::winit::event::Event::WindowEvent {
+                window_id,
+                event: event.clone(),
+            },
+        );
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(window_size) => {
@@ -209,10 +287,16 @@ impl ApplicationHandler for Application {
                 self.redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => match event {
+                KeyEvent {
+                    repeat: false,
+                    state: ElementState::Pressed,
+                    physical_key: Code(KeyCode::Tab),
+                    ..
+                } => self.toggle_ui(),
                 KeyEvent { repeat: false, .. } => self.handle_input(event),
                 _ => (), // Ignore OS-level repetition for held keys
             },
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::CursorMoved { position, .. } if !self.show_ui => {
                 let new_position: PhysicalPosition<f32> = PhysicalPosition {
                     x: position.x as f32,
                     y: position.y as f32,

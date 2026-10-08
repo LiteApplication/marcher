@@ -6,8 +6,6 @@
 // Also it requires double curly brackets for templates reasons
 // =========================================================================
 
-#define MAX_STEPS 30
-#define MAX_DIST 30.0
 #define SURF_DIST (1.0/256.0)
 #define SURF_DIST_TOLERENCE 1.01
 #define MAX_REFLECTION 10
@@ -16,6 +14,8 @@
 // The collisions that can happen
 {object_collision_id_definition}
 
+uniform int max_steps;
+uniform float max_dist;
 uniform vec3 camera_position;
 uniform mat3 camera_rotation_mat;
 uniform vec2 screen_size;
@@ -125,7 +125,7 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
     float total_dist = 0.0;
     CollisionInfo col;
 
-    for (int step = 0; step < MAX_STEPS; step++) {{
+    for (int step = 0; step < max_steps; step++) {{
         vec3 p = ro + rd * total_dist;
         float dist = sdf_scene(p);
 
@@ -136,7 +136,7 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
 
         total_dist += dist;
 
-        if (total_dist >= MAX_DIST) {{
+        if (total_dist >= max_dist) {{
             return vec3(1.0,1.0,1.0);
         }}
     }}

@@ -6,18 +6,24 @@
 // Also it requires double curly brackets for templates reasons
 // =========================================================================
 
-#define MAX_STEPS 1000
-#define MAX_DIST 30.0
 #define SURF_DIST (1.0/1024.0)
 #define SURF_DIST_TOLERENCE ( 1.0 + (2.0 * SURF_DIST ))
-#define MAX_REFLECTION 20
-#define NUM_RAYS 1
 #define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
 #define NORMAL_CALCULATION_VECTOR vec2(0.001, 0.0)
 
 // The collisions that can happen
 {object_collision_id_definition}
 
+#define NUM_RAYS_CAP 4
+#define MAX_REFLECTION_CAP 20
+// The array sizes must be known at compile time, so the matching uniforms are clamped to these
+uniform int max_steps;
+uniform float max_dist;
+uniform int max_reflection;
+uniform int num_rays;
+uniform vec3 light_direction;
+uniform vec3 light_color;
+uniform float light_intensity;
 uniform vec3 camera_position;
 uniform mat3 camera_rotation_mat;
 uniform vec2 screen_size;
@@ -169,28 +175,25 @@ vec3 evaluateBRDF(Material mat,vec3 N,vec3 V, vec3 lightDir,vec3 lightRadiance, 
 
 
 
-vec3 calculateColor(CollisionInfo collision[NUM_RAYS][MAX_REFLECTION], vec3 bgColor) {{
+vec3 calculateColor(CollisionInfo collision[MAX_REFLECTION_CAP], vec3 bgColor) {{
     vec3 finalColor = vec3(0.0);
     vec3 remaining = vec3(1.0);
 
-    uint ray = 0;
-
-    // TODO: uniform or something
-    vec3 lightDir = normalize(vec3(0.5, 0.75, -0.4));
-    vec3 lightRadiance = vec3(1.0, 0.93, 0.83) * 3.0; // somewhat sunny, multiplied by 3 for HDR
+    vec3 lightDir = normalize(light_direction);
+    vec3 lightRadiance = light_color * light_intensity;
     vec3 ambientRadiance = vec3(0.03);
 
-    for (int i = 0; i < MAX_REFLECTION; i++) {{
+    for (int i = 0; i < max_reflection; i++) {{
         // If this bounce missed everything, add the sky color multiplied
         // by the current light throughput, and terminate.
-        if (!collision[ray][i].hit) {{
+        if (!collision[i].hit) {{
             finalColor += remaining * bgColor;
             break;
         }}
 
-        Material mat = MATERIAL_LIST[collision[ray][i].materialId];
-        vec3 N =collision[ray][i].surfaceNormal;
-        vec3 V =collision[ray][i].viewDir;
+        Material mat = MATERIAL_LIST[collision[i].materialId];
+        vec3 N =collision[i].surfaceNormal;
+        vec3 V =collision[i].viewDir;
 
         // 4% reflectance seems to be a common value for dielectric materials so we use that as base.
         //water is around 0.02,glass/plastic around 0.04, dense glass 0.05. If I end up really tweaking the values, maybe I'll use 0.2.
@@ -213,41 +216,39 @@ vec3 calculateColor(CollisionInfo collision[NUM_RAYS][MAX_REFLECTION], vec3 bgCo
 }}
 
 vec3 raymarch(vec3 ro, vec3 rd) {{
-    CollisionInfo collision[NUM_RAYS][MAX_REFLECTION];
+    CollisionInfo collision[MAX_REFLECTION_CAP];
 
-    for (int ray = 0; ray < NUM_RAYS; ray++) {{
-        for (int j = 0; j < MAX_REFLECTION; j++) {{
-            collision[ray][j].hit = false;
-        }}
+    for (int j = 0; j < max_reflection; j++) {{
+        collision[j].hit = false;
+    }}
 
-        for (int reflection = 0; reflection < MAX_REFLECTION; reflection++) {{
-            bool hitThisBounce = false;
-            float total_dist = 0.0;
+    for (int reflection = 0; reflection < max_reflection; reflection++) {{
+        bool hitThisBounce = false;
+        float total_dist = 0.0;
 
-            for (int i = 0; i < MAX_STEPS; i++) {{
-                vec3 p = ro + rd * total_dist;
-                float dist = sdf_scene(p);
+        for (int i = 0; i < max_steps; i++) {{
+            vec3 p = ro + rd * total_dist;
+            float dist = sdf_scene(p);
 
-                if (dist <= SURF_DIST) {{
-                    collision[ray][reflection] = getCollision(p, rd);
-                    collision[ray][reflection].hit = true;
-                    hitThisBounce = true;
+            if (dist <= SURF_DIST) {{
+                collision[reflection] = getCollision(p, rd);
+                collision[reflection].hit = true;
+                hitThisBounce = true;
 
-                    rd = reflect(rd, collision[ray][reflection].surfaceNormal);
-                    ro = p + collision[ray][reflection].surfaceNormal * NUDGE_AFTER_BOUNCE;
-                    break;
-                }}
-
-                total_dist += dist;
-
-                if (total_dist >= MAX_DIST) {{
-                    break;
-                }}
-            }}
-
-            if (!hitThisBounce) {{
+                rd = reflect(rd, collision[reflection].surfaceNormal);
+                ro = p + collision[reflection].surfaceNormal * NUDGE_AFTER_BOUNCE;
                 break;
             }}
+
+            total_dist += dist;
+
+            if (total_dist >= max_dist) {{
+                break;
+            }}
+        }}
+
+        if (!hitThisBounce) {{
+            break;
         }}
     }}
 

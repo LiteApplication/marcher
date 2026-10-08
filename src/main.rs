@@ -22,7 +22,7 @@ fn main() {
 
     materials.add_material(
         "colored_thingy".to_string(),
-        PresetSurface::from_preset(MaterialPreset::Gold)
+        PresetSurface::from_preset(MaterialPreset::EmissiveLight)
             .with_roughness(0.0)
             .unwrap(),
     );
