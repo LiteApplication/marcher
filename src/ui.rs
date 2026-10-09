@@ -66,6 +66,18 @@ impl Application {
         let shaders = Self::init_shaders(&display, fragment_builder)
             .context("could not initialize the shaders")?;
 
+        // The shader to start with can be given as the first argument
+        let current_shader = match std::env::args().nth(1) {
+            Some(wanted) => shaders
+                .iter()
+                .position(|(name, ..)| *name == wanted)
+                .with_context(|| {
+                    let names: Vec<_> = shaders.iter().map(|(name, ..)| *name).collect();
+                    format!("unknown shader {wanted:?}, available: {names:?}")
+                })?,
+            None => 0,
+        };
+
         let mut imgui = imgui::Context::create();
         imgui.set_ini_filename(None);
         let mut platform = WinitPlatform::new(&mut imgui);
@@ -79,7 +91,7 @@ impl Application {
             display,
             vertex_buffer,
             shaders,
-            current_shader: 0,
+            current_shader,
             imgui,
             platform,
             renderer,

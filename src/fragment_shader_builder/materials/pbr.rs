@@ -1,6 +1,6 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 
-use crate::fragment_shader_builder::materials::Material;
+use crate::{fragment_shader_builder::materials::Material, graphical_types::normalize_vector};
 
 pub enum MaterialPreset {
     Gold,
@@ -116,6 +116,24 @@ impl PresetSurface {
         }
         self.roughness = roughness;
         Ok(self)
+    }
+
+    /// Emission is a radiance, so it can go above 1.0
+    pub fn with_emission(mut self, r: f32, g: f32, b: f32) -> Result<Self> {
+        if r < 0.0 || g < 0.0 || b < 0.0 {
+            return Err(anyhow!("Emission components must be positive"));
+        }
+        self.emission = (r, g, b);
+        Ok(self)
+    }
+
+    /// Emission is a radiance, so it can go above 1.0, albedo values are capped at one for this.
+    pub fn with_emission_albedo(self, r: f32, g: f32, b: f32) -> Result<Self> {
+        let albedo = normalize_vector((r, g, b)).unwrap_or((0.0, 0.0, 0.0));
+        println!("albedo : {:?}", albedo);
+        Ok(self
+            .with_emission(r, g, b)?
+            .with_albedo(albedo.0, albedo.1, albedo.2)?)
     }
 
     pub fn with_albedo(mut self, r: f32, g: f32, b: f32) -> Result<Self> {

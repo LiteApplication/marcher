@@ -63,7 +63,7 @@ impl TestFragmentBuilder {
 }
 
 macro_rules! fill {
-    ($self:ident, $path:literal) => {
+    ($self:ident, $path:literal $(, $name:ident = $value:expr)*) => {
         format!(
             include_str!($path),
             material_list_definition = $self.material_list_def(),
@@ -71,6 +71,7 @@ macro_rules! fill {
             scene_unified_sdf = $self.scene.get_global_sdf(),
             collision_checks = $self.scene.collision_checks(),
             object_collision_id_definition = $self.scene.define_collision_ids(&$self.materials)
+            $(, $name = $value)*
         )
     };
 }
@@ -85,7 +86,15 @@ impl FragmentBuilder for TestFragmentBuilder {
             ("depth", fill!(self, "../shaders/depth.glsl")),
             ("normal", fill!(self, "../shaders/normal.glsl")),
             ("pbr", fill!(self, "../shaders/pbr.glsl")),
-            ("path tracing", fill!(self, "../shaders/path_tracing.glsl")),
+            (
+                "pbr_lights",
+                fill!(
+                    self,
+                    "../shaders/pbr_lights.glsl",
+                    lights_definition = self.scene.lights_definition()
+                ),
+            ),
+            ("path_tracing", fill!(self, "../shaders/path_tracing.glsl")),
         ]
     }
 }

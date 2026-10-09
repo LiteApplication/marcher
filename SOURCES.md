@@ -32,3 +32,5 @@ https://github.com/TheRealMJP/BakingLab/blob/master/BakingLab/ACES.hlsl
 https://learnopengl.com/Advanced-Lighting/Gamma-Correction
 > For some preset values
 https://blog.selfshadow.com/publications/s2013-shading-course/hoffman/s2013_pbs_physics_math_slides.pdf
+> Thanks once again to Inigo Quilez for his work (and nurof3n for the large lights handling)
+https://iquilezles.org/articles/rmshadows/

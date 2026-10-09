@@ -22,7 +22,7 @@ fn main() {
 
     materials.add_material(
         "colored_thingy".to_string(),
-        PresetSurface::from_preset(MaterialPreset::EmissiveLight)
+        PresetSurface::from_preset(MaterialPreset::Gold)
             .with_roughness(0.0)
             .unwrap(),
     );
@@ -44,7 +44,40 @@ fn main() {
         PresetSurface::from_preset(MaterialPreset::Aluminum),
     );
 
+    materials.add_material(
+        "lamp".to_string(),
+        PresetSurface::from_preset(MaterialPreset::EmissiveLight),
+    );
+
+    materials.add_material(
+        "red_lamp".to_string(),
+        PresetSurface::from_preset(MaterialPreset::EmissiveLight)
+            .with_emission_albedo(10.0, 1.0, 1.0)
+            .unwrap(),
+    );
+    materials.add_material(
+        "blue_lamp".to_string(),
+        PresetSurface::from_preset(MaterialPreset::EmissiveLight)
+            .with_emission_albedo(1.0, 2.0, 10.0)
+            .unwrap(),
+    );
+
     let mut scene = Scene::new();
+
+    for (center, material) in [
+        ([3.0, 2.0, 2.0], "red_lamp"),
+        ([-1.0, 2.0, 4.0], "blue_lamp"),
+        ([-2.0, 3.0, 1.0], "lamp"),
+    ] {
+        scene.add_object(
+            Sphere::build(
+                center,
+                0.2,
+                materials.get_material(&material.to_string()).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
 
     scene.add_object(
         Sphere::build(

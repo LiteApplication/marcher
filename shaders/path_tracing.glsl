@@ -257,14 +257,14 @@ vec3 raymarch(vec3 ro, vec3 rd, vec3 bgColor) {{
 void main() {{
     uvec2 pixelCoord = uvec2(gl_FragCoord.xy);
     uint pixelIndex = pixelCoord.x + pixelCoord.y * uint(screen_size.x);
-    rngState = pcgHash(pixelIndex);// ^ pcgHash(seed_time));
+    rngState = pcgHash(pixelIndex) ^ (pcgHash(seed_time));
 
     vec3 background_color = vec3(0.2, 0.3, 0.4)/float(10);
     vec3 total_radiance = vec3(0.0);
 
     for (int s = 0; s < num_rays; s++) {{
-        //vec2 jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
-        vec2 jitter = vec2(0);
+        vec2 jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
+        //vec2 jitter = vec2(0);
         vec2 uv = ((gl_FragCoord.xy + jitter) - 0.5 * screen_size) / screen_size.y;
 
         vec3 ray_origin = camera_position;

@@ -103,7 +103,22 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
                 range: (0.0, 20.0),
             },
         ],
-        "path tracing" => vec![
+        "pbr_lights" => vec![
+            max_steps(1000),
+            max_dist,
+            max_reflection(20), // the max is also set in the shader as a constant
+            Setting::Float {
+                name: "light_power",
+                value: 25.0,
+                range: (0.0, 200.0),
+            },
+            Setting::Float {
+                name: "shadow_softness",
+                value: 8.0,
+                range: (1.0, 64.0),
+            },
+        ],
+        "path_tracing" => vec![
             max_steps(100),
             max_dist,
             max_reflection(50),

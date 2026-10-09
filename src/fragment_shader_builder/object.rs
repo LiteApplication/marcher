@@ -48,6 +48,12 @@ pub trait SceneObject {
         )
     }
     fn get_function_name(&self) -> String;
+
+    /// Spherical objects return their (center, radius). If their material is emissive,
+    /// the shaders that support it treat them as a light.
+    fn get_sphere(&self) -> Option<([f32; 3], f32)> {
+        None
+    }
 }
 
 pub struct ArbitraryObject {
@@ -137,6 +143,9 @@ impl SceneObject for Sphere {
             ray = "ray",
             center = self.vec3_center()
         )
+    }
+    fn get_sphere(&self) -> Option<([f32; 3], f32)> {
+        Some((self.center, self.r))
     }
 }
 
