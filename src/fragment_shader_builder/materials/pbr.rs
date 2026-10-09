@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 
 use crate::{fragment_shader_builder::materials::Material, graphical_types::normalize_vector};
 
@@ -13,6 +13,7 @@ pub enum MaterialPreset {
     Rubber,
     Glass,
     Water,
+    FrostedGlass,
     EmissiveLight,
 }
 
@@ -21,6 +22,8 @@ pub struct PresetSurface {
     metallic: f32,
     roughness: f32,
     ior: f32,
+    /// 0.0 is opaque, 1.0 lets all the light that is not reflected through (refracted according to the ior)
+    transmission: f32,
     emission: (f32, f32, f32),
 }
 
@@ -32,6 +35,7 @@ impl PresetSurface {
                 metallic: 1.0,
                 roughness: 0.15,
                 ior: 1.0,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
             MaterialPreset::Copper => Self {
@@ -39,6 +43,7 @@ impl PresetSurface {
                 metallic: 1.0,
                 roughness: 0.2,
                 ior: 1.0,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
             MaterialPreset::Aluminum => Self {
@@ -46,6 +51,7 @@ impl PresetSurface {
                 metallic: 1.0,
                 roughness: 0.25,
                 ior: 1.0,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
             MaterialPreset::Iron => Self {
@@ -53,6 +59,7 @@ impl PresetSurface {
                 metallic: 1.0,
                 roughness: 0.35,
                 ior: 1.0,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
             MaterialPreset::Silver => Self {
@@ -60,6 +67,7 @@ impl PresetSurface {
                 metallic: 1.0,
                 roughness: 0.1,
                 ior: 1.0,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
 
@@ -68,6 +76,7 @@ impl PresetSurface {
                 metallic: 0.0,
                 roughness: 0.3,
                 ior: 1.5,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
             MaterialPreset::PlasticWhite => Self {
@@ -75,6 +84,7 @@ impl PresetSurface {
                 metallic: 0.0,
                 roughness: 0.25,
                 ior: 1.5,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
             MaterialPreset::Rubber => Self {
@@ -82,6 +92,7 @@ impl PresetSurface {
                 metallic: 0.0,
                 roughness: 0.85,
                 ior: 1.52,
+                transmission: 0.0,
                 emission: (0.0, 0.0, 0.0),
             },
 
@@ -90,6 +101,7 @@ impl PresetSurface {
                 metallic: 0.0,
                 roughness: 0.02,
                 ior: 1.52,
+                transmission: 0.5,
                 emission: (0.0, 0.0, 0.0),
             },
             MaterialPreset::Water => Self {
@@ -97,6 +109,16 @@ impl PresetSurface {
                 metallic: 0.0,
                 roughness: 0.05,
                 ior: 1.333,
+                transmission: 1.0,
+                emission: (0.0, 0.0, 0.0),
+            },
+
+            MaterialPreset::FrostedGlass => Self {
+                albedo: (0.95, 0.97, 1.0),
+                metallic: 0.0,
+                roughness: 0.4,
+                ior: 1.52,
+                transmission: 1.0,
                 emission: (0.0, 0.0, 0.0),
             },
 
@@ -105,6 +127,7 @@ impl PresetSurface {
                 metallic: 0.0,
                 roughness: 1.0,
                 ior: 1.0,
+                transmission: 0.0,
                 emission: (10.0, 9.5, 8.5),
             },
         }
@@ -115,6 +138,25 @@ impl PresetSurface {
             return Err(anyhow!("Roughness must be between 0.0 and 1.0"));
         }
         self.roughness = roughness;
+        Ok(self)
+    }
+
+    /// Index of refraction, 1.0 is vacuum, water is 1.333, glass around 1.5 and diamond 2.42.
+    /// It also sets the reflectivity of dielectrics at normal incidence.
+    pub fn with_ior(mut self, ior: f32) -> Result<Self> {
+        if ior < 1.0 {
+            return Err(anyhow!("Index of refraction must be at least 1.0"));
+        }
+        self.ior = ior;
+        Ok(self)
+    }
+
+    /// How much of the light goes through the surface instead of being scattered, 0.0 is opaque
+    pub fn with_transmission(mut self, transmission: f32) -> Result<Self> {
+        if !(0.0..=1.0).contains(&transmission) {
+            return Err(anyhow!("Transmission must be between 0.0 and 1.0"));
+        }
+        self.transmission = transmission;
         Ok(self)
     }
 
@@ -164,5 +206,9 @@ impl Material for PresetSurface {
 
     fn get_roughness(&self) -> f32 {
         self.roughness
+    }
+
+    fn get_transmission(&self) -> f32 {
+        self.transmission
     }
 }

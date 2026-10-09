@@ -29,6 +29,8 @@ struct Material {{
     float roughness;
     float ior;
     vec3  emission;
+    // 0.0 is opaque, 1.0 lets the light through (refracted according to ior)
+    float transmission;
 }};
 
 

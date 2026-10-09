@@ -2,7 +2,7 @@ mod camera;
 mod settings;
 
 use super::fragment_shader_builder::FragmentBuilder;
-use std::{collections::HashMap, fs, time::Instant};
+use std::{collections::HashMap, time::Instant};
 
 use glium::{
     Surface, VertexBuffer,
@@ -44,6 +44,7 @@ pub(crate) struct Application {
 
     last_cursor_position: PhysicalPosition<f32>,
     start_time: Instant,
+    last_frame: Instant,
 }
 
 impl Application {
@@ -55,6 +56,11 @@ impl Application {
         //    glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
         let (window, display) =
             glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
+        println!(
+            "Using GPU: {} (OpenGL {})",
+            display.get_opengl_renderer_string(),
+            display.get_opengl_version_string()
+        );
         window
             .set_cursor_grab(window::CursorGrabMode::Locked)
             .or_else(|_| window.set_cursor_grab(window::CursorGrabMode::Confined))
@@ -100,6 +106,7 @@ impl Application {
             camera,
             last_cursor_position: PhysicalPosition { x: 0.0, y: 0.0 },
             start_time: Instant::now(),
+            last_frame: Instant::now(),
         })
     }
 
@@ -174,28 +181,34 @@ impl Application {
     }
 
     fn redraw(&mut self) {
+        // Time since the previous frame, so movement speed doesn't depend on the frame rate
+        let now = Instant::now();
+        // Clamped so a long stall (e.g. a shader recompile) doesn't teleport the camera
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+
         // Let's start with input handling
 
         if self.is_pressed(glium::winit::keyboard::KeyCode::KeyW) {
             self.camera
-                .move_in_direction(MovementDirection::Front, 1.0 / 60.0); // TODO: Real timing
+                .move_in_direction(MovementDirection::Front, dt);
         } else if self.is_pressed(glium::winit::keyboard::KeyCode::KeyS) {
             self.camera
-                .move_in_direction(MovementDirection::Back, 1.0 / 60.0);
+                .move_in_direction(MovementDirection::Back, dt);
         }
         if self.is_pressed(glium::winit::keyboard::KeyCode::KeyA) {
             self.camera
-                .move_in_direction(MovementDirection::Left, 1.0 / 60.0);
+                .move_in_direction(MovementDirection::Left, dt);
         } else if self.is_pressed(glium::winit::keyboard::KeyCode::KeyD) {
             self.camera
-                .move_in_direction(MovementDirection::Right, 1.0 / 60.0);
+                .move_in_direction(MovementDirection::Right, dt);
         }
         if self.is_pressed(glium::winit::keyboard::KeyCode::Space) {
             self.camera
-                .move_in_direction(MovementDirection::Up, 1.0 / 60.0);
+                .move_in_direction(MovementDirection::Up, dt);
         } else if self.is_pressed(glium::winit::keyboard::KeyCode::ShiftLeft) {
             self.camera
-                .move_in_direction(MovementDirection::Down, 1.0 / 60.0);
+                .move_in_direction(MovementDirection::Down, dt);
         }
 
         // Then we draw the frame

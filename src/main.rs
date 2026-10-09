@@ -1,3 +1,4 @@
+use anyhow::{Error, Result};
 use fragment_shader_builder::TestFragmentBuilder;
 
 use crate::fragment_shader_builder::{
@@ -13,7 +14,7 @@ mod fragment_shader_builder;
 mod graphical_types;
 mod ui;
 
-fn main() {
+fn main() -> Result<()> {
     let event_loop = glium::winit::event_loop::EventLoop::builder()
         .build()
         .expect("event loop building");
@@ -58,8 +59,12 @@ fn main() {
     materials.add_material(
         "blue_lamp".to_string(),
         PresetSurface::from_preset(MaterialPreset::EmissiveLight)
-            .with_emission_albedo(1.0, 2.0, 10.0)
-            .unwrap(),
+            .with_emission_albedo(1.0, 2.0, 10.0)?,
+    );
+
+    materials.add_material(
+        "glass".to_string(),
+        PresetSurface::from_preset(MaterialPreset::Glass).with_ior(1.2)?,
     );
 
     let mut scene = Scene::new();
@@ -105,16 +110,23 @@ fn main() {
         materials.get_material(&"floor".to_string()).unwrap(),
     ));
 
+    scene.add_object(BoxObject::build(
+        [0.0, 3.0, 0.0],
+        [0.5, 0.5, 0.5],
+        materials
+            .get_material(&"colored_thingy3".to_string())
+            .unwrap(),
+    )?);
+
     scene.add_object(
         BoxObject::build(
-            [0.0, 3.0, 0.0],
-            [0.5, 0.5, 0.5],
-            materials
-                .get_material(&"colored_thingy3".to_string())
-                .unwrap(),
+            [1.0, 3.0, 2.0],
+            [0.5, 1.0, 1.0],
+            materials.get_material(&"glass".to_string()).unwrap(),
         )
         .unwrap(),
     );
+
     let fragment_builder = TestFragmentBuilder::new(materials, scene);
 
     fragment_builder.debug_print();
@@ -126,4 +138,5 @@ fn main() {
         .expect("Error while running the app");
 
     let _ = materials;
+    Ok(())
 }

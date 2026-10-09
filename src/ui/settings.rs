@@ -80,6 +80,18 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
         range: (1, range_end),
     };
 
+    // The ranges' ends match the *_CAP defines in pbr.glsl and pbr_lights.glsl
+    let max_rays = Setting::Int {
+        name: "max_rays",
+        value: 16,
+        range: (1, 40),
+    };
+    let ray_stack_size = Setting::Int {
+        name: "ray_stack_size",
+        value: 8,
+        range: (1, 8),
+    };
+
     match shader {
         "depth" => vec![max_steps(256), max_dist],
         "normal" => vec![max_steps(30), max_dist],
@@ -88,6 +100,8 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
             max_steps(1000),
             max_dist,
             max_reflection(20),
+            max_rays,
+            ray_stack_size,
             Setting::Vec3 {
                 name: "light_direction",
                 value: [0.5, 0.75, -0.4],
@@ -107,6 +121,8 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
             max_steps(1000),
             max_dist,
             max_reflection(20), // the max is also set in the shader as a constant
+            max_rays,
+            ray_stack_size,
             Setting::Float {
                 name: "light_power",
                 value: 25.0,

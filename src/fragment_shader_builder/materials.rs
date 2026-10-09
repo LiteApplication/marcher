@@ -1,29 +1,21 @@
-mod colored_surface;
 mod pbr;
 
 use std::rc::Rc;
 
-pub use colored_surface::*;
 pub use pbr::{MaterialPreset, PresetSurface};
 
 /// This trait represents some material that we will use inside the verted shader to
 pub trait Material {
     /// Get the code to define the struct for this material
-    ///
-    /// This should be compatible with what is defined in [`MATERIAL_STRUCT_DEF`]
-    /// ```c
-    /// struct {
-    ///     vec3 color;
-    /// } Material;
-    /// ```
     fn get_struct(&self) -> String {
         let (r, g, b) = self.get_albedo();
         let metallic = self.get_metallic();
         let roughness = self.get_roughness();
         let ior = self.get_index_of_refraction();
         let (e_r, e_g, e_b) = self.get_emission();
+        let transmission = self.get_transmission();
         return format!(
-            "Material(vec3({r}, {g}, {b}), {metallic}, {roughness}, {ior}, vec3({e_r}, {e_g}, {e_b}))"
+            "Material(vec3({r}, {g}, {b}), {metallic}, {roughness}, {ior}, vec3({e_r}, {e_g}, {e_b}), {transmission})"
         );
     }
 
@@ -31,6 +23,8 @@ pub trait Material {
     fn get_metallic(&self) -> f32;
     fn get_roughness(&self) -> f32;
     fn get_index_of_refraction(&self) -> f32;
+    /// 0.0 is opaque, 1.0 is fully transparent (apart from the reflections)
+    fn get_transmission(&self) -> f32;
     fn get_emission(&self) -> (f32, f32, f32);
 }
 

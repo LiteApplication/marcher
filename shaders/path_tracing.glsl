@@ -9,6 +9,11 @@
 #define SURF_DIST (1.0/256.0)
 #define SURF_DIST_TOLERENCE 1.01
 #define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
+#define NUDGE_AFTER_REFRACT (SURF_DIST * 4)
+// Reflections a ray can make inside of a transparent material before being dropped
+#define MAX_INTERNAL_BOUNCES 2
+// Rays carrying less light than this are dropped
+#define MIN_RAY_WEIGHT 0.01
 #define NORMAL_CALCULATION_VECTOR vec2(0.001, 0.0)
 
 // The collisions that can happen
@@ -31,6 +36,8 @@ struct Material {{
     float roughness;
     float ior;
     vec3  emission;
+    // 0.0 is opaque, 1.0 lets the light through (refracted according to ior)
+    float transmission;
 }};
 
 
@@ -98,6 +105,15 @@ vec3 cosineWeightedSample(vec3 N) {{
     return normalize(tangent * x + bitangent * y + N * z);
 }}
 
+// Normal of a random microfacet, the rougher the surface the further it can be from N.
+// Used to scatter the rays going through or bouncing off rough glass.
+vec3 roughNormal(vec3 N, float roughness, vec3 rd) {{
+    float alpha = roughness * roughness;
+    vec3 Nm = normalize(mix(N, cosineWeightedSample(N), alpha));
+    // A microfacet facing away from the ray can't be hit
+    return dot(rd, Nm) < 0.0 ? Nm : N;
+}}
+
 // A distance function per object
 {scene_objects_function_definition}
 
@@ -158,6 +174,27 @@ float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
     return ggx1 * ggx2;
 }}
 
+// Reflectance of a dielectric at normal incidence, from its index of refraction (air being 1.0)
+float iorToF0(float ior) {{
+    float r = (ior - 1.0) / (ior + 1.0);
+    return r * r;
+}}
+
+// Fresnel reflectance of an interface between air and a transparent material (Schlick approximation).
+// N faces the ray, inside tells if the ray is currently travelling inside of the material.
+// Also gives the refracted direction, the reflectance is 1.0 on total internal reflection.
+float dielectricFresnel(vec3 rd, vec3 N, float ior, bool inside, out vec3 refractDir) {{
+    float eta = inside ? ior : 1.0 / ior;
+    refractDir = refract(rd, N, eta);
+    if (dot(refractDir, refractDir) == 0.0) {{
+        return 1.0;
+    }}
+    // Schlick is only valid with the angle on the less dense side
+    float cosTheta = inside ? dot(refractDir, -N) : dot(-rd, N);
+    float F0 = iorToF0(ior);
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}}
+
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
 {{
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
@@ -193,6 +230,9 @@ vec3 evalBRDF(Material mat, vec3 N, vec3 V, vec3 L, vec3 F0) {{
 vec3 raymarch(vec3 ro, vec3 rd, vec3 bgColor) {{
     vec3 throughput = vec3(1.0);
     vec3 radiance = vec3(0.0);
+    // Is the ray travelling inside of a transparent material
+    bool inside = false;
+    int internalBounces = 0;
 
     for (int bounce = 0; bounce < max_reflection; bounce++) {{
         bool hit = false;
@@ -201,7 +241,8 @@ vec3 raymarch(vec3 ro, vec3 rd, vec3 bgColor) {{
 
         for (int step = 0; step < max_steps; step++) {{
             vec3 p = ro + rd * total_dist;
-            float dist = sdf_scene(p);
+            // Inside of a transparent material the SDF is negative, so we march on its opposite
+            float dist = inside ? -sdf_scene(p) : sdf_scene(p);
 
             if (dist <= SURF_DIST) {{
                 col = getCollision(p, rd);
@@ -227,19 +268,58 @@ vec3 raymarch(vec3 ro, vec3 rd, vec3 bgColor) {{
         // 1. Accumulate emissive light
         radiance += throughput * mat.emission;
 
-        // 2. Sample new direction via cosine-weighted distribution
-        vec3 N = col.surfaceNormal;
-        vec3 V = -rd;
-        vec3 newDir = cosineWeightedSample(N);
+        // Make the normal face the ray, whichever side of the surface it comes from
+        vec3 N = inside ? -col.surfaceNormal : col.surfaceNormal;
 
-        // 3. Update throughput: throughput *= PI * BRDF
-        vec3 F0 = mix(vec3(0.04), mat.albedo, mat.metallic);
-        vec3 brdf = evalBRDF(mat, N, V, newDir, F0);
-        throughput *= PI * brdf;
+        if (randomFloat() < mat.transmission) {{
+            // 2. Transparent surface: reflect or refract, picked with a probability equal to the Fresnel
+            // reflectance, so neither branch needs to be weighted
+            // Rough glass scatters the rays, using a random microfacet normal
+            vec3 Nm = roughNormal(N, mat.roughness, rd);
+            vec3 refractDir;
+            float F = dielectricFresnel(rd, Nm, mat.ior, inside, refractDir);
+            if (F < 1.0 && dot(refractDir, N) >= 0.0) {{
+                // the microfacet sent it the wrong way
+                Nm = N;
+                F = dielectricFresnel(rd, N, mat.ior, inside, refractDir);
+            }}
+            if (randomFloat() < F) {{
+                if (inside && ++internalBounces > MAX_INTERNAL_BOUNCES) {{
+                    break;
+                }}
+                vec3 reflectDir = reflect(rd, Nm);
+                if (dot(reflectDir, N) <= 0.0) {{
+                    reflectDir = reflect(rd, N);
+                }}
+                ro = col.hitPoint + N * NUDGE_AFTER_BOUNCE;
+                rd = reflectDir;
+            }} else {{
+                // The material tints the light going through it
+                throughput *= mat.albedo;
+                // Cross the surface, further than a bounce would so we don't hit it again
+                ro = col.hitPoint - N * NUDGE_AFTER_REFRACT;
+                rd = refractDir;
+                inside = !inside;
+            }}
+        }} else {{
+            // 2. Sample new direction via cosine-weighted distribution
+            vec3 V = -rd;
+            vec3 newDir = cosineWeightedSample(N);
 
-        // 4. Update ray state for the next bounce
-        ro = col.hitPoint + N * NUDGE_AFTER_BOUNCE;
-        rd = newDir;
+            // 3. Update throughput: throughput *= PI * BRDF
+            vec3 F0 = mix(vec3(iorToF0(mat.ior)), mat.albedo, mat.metallic);
+            vec3 brdf = evalBRDF(mat, N, V, newDir, F0);
+            throughput *= PI * brdf;
+
+            // 4. Update ray state for the next bounce
+            ro = col.hitPoint + N * NUDGE_AFTER_BOUNCE;
+            rd = newDir;
+            inside = false;
+        }}
+
+        if (max(throughput.r, max(throughput.g, throughput.b)) < MIN_RAY_WEIGHT) {{
+            break;
+        }}
 
         // 5. Russian Roulette path termination
         if (bounce > 2) {{

@@ -34,3 +34,5 @@ https://learnopengl.com/Advanced-Lighting/Gamma-Correction
 https://blog.selfshadow.com/publications/s2013-shading-course/hoffman/s2013_pbs_physics_math_slides.pdf
 > Thanks once again to Inigo Quilez for his work (and nurof3n for the large lights handling)
 https://iquilezles.org/articles/rmshadows/
+> Could be needed later for globa illumination to speed up path tracing ???
+https://jcgt.org/published/0008/02/01/

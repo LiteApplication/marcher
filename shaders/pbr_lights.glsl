@@ -14,11 +14,20 @@
 // The collisions that can happen
 {object_collision_id_definition}
 
-#define MAX_REFLECTION_CAP 20
-// The array sizes must be known at compile time, so the matching uniforms are clamped to these
+#define NUDGE_AFTER_REFRACT (SURF_DIST * 4)
+// Reflections a ray can make inside of a transparent material before being dropped
+#define MAX_INTERNAL_BOUNCES 2
+// Rays carrying less light than this are dropped
+#define MIN_RAY_WEIGHT 0.1
+// Most rays waiting to be traced, and most rays traced for a pixel. The stack's size must be known at compile time, so the matching uniforms are clamped to these.
+#define RAY_STACK_SIZE_CAP 8
+#define MAX_RAYS_CAP 40
 uniform int max_steps;
 uniform float max_dist;
 uniform int max_reflection;
+// Limits for the rays that transparent surfaces split in two, clamped to the *_CAP defines
+uniform int max_rays;
+uniform int ray_stack_size;
 // The emissive spheres of the scene, used as lights (NUM_LIGHTS and the LIGHT_* arrays)
 {lights_definition}
 uniform float shadow_softness;
@@ -36,6 +45,8 @@ struct Material {{
     float roughness;
     float ior;
     vec3  emission;
+    // 0.0 is opaque, 1.0 lets the light through (refracted according to ior)
+    float transmission;
 }};
 
 
@@ -69,6 +80,45 @@ float smoothMerge(float shapeA, float shapeB, float k) {{
 
 vec3 reflectVector(vec3 Ri, vec3 Normal) {{
     return Ri - 2.0 * dot(Ri, Normal) * Normal;
+}}
+
+uint rngState = 0;
+uint pcgHash(uint inputVal) {{
+    uint state = inputVal * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}}
+
+float randomFloat() {{
+    rngState = pcgHash(rngState);
+    return float(rngState) / 4294967295.0;
+}}
+
+vec3 cosineWeightedSample(vec3 N) {{
+    float u1 = randomFloat();
+    float u2 = randomFloat();
+
+    float r = sqrt(u1);
+    float theta = 2.0 * PI * u2;
+
+    float x = r * cos(theta);
+    float y = r * sin(theta);
+    float z = sqrt(max(0.0, 1.0 - u1));
+
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, N));
+    vec3 bitangent = cross(N, tangent);
+
+    return normalize(tangent * x + bitangent * y + N * z);
+}}
+
+// Normal of a random microfacet, the rougher the surface the further it can be from N.
+// Used to scatter the rays going through or bouncing off rough glass.
+vec3 roughNormal(vec3 N, float roughness, vec3 rd) {{
+    float alpha = roughness * roughness;
+    vec3 Nm = normalize(mix(N, cosineWeightedSample(N), alpha));
+    // A microfacet facing away from the ray can't be hit
+    return dot(rd, Nm) < 0.0 ? Nm : N;
 }}
 
 // A distance function per object
@@ -129,6 +179,27 @@ float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
     float ggx1 = GeometrySchlickGGX(NdotL, roughness);
 
     return ggx1 * ggx2;
+}}
+
+// Reflectance of a dielectric at normal incidence, from its index of refraction (air being 1.0)
+float iorToF0(float ior) {{
+    float r = (ior - 1.0) / (ior + 1.0);
+    return r * r;
+}}
+
+// Fresnel reflectance of an interface between air and a transparent material (Schlick approximation).
+// N faces the ray, inside tells if the ray is currently travelling inside of the material.
+// Also gives the refracted direction, the reflectance is 1.0 on total internal reflection.
+float dielectricFresnel(vec3 rd, vec3 N, float ior, bool inside, out vec3 refractDir) {{
+    float eta = inside ? ior : 1.0 / ior;
+    refractDir = refract(rd, N, eta);
+    if (dot(refractDir, refractDir) == 0.0) {{
+        return 1.0;
+    }}
+    // Schlick is only valid with the angle on the less dense side
+    float cosTheta = inside ? dot(refractDir, -N) : dot(-rd, N);
+    float F0 = iorToF0(ior);
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }}
 
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
@@ -248,85 +319,124 @@ vec3 directLighting(Material mat, CollisionInfo hit, vec3 F0) {{
     return total;
 }}
 
-vec3 calculateColor(CollisionInfo collision[MAX_REFLECTION_CAP], vec3 bgColor) {{
+// A ray waiting to be traced, transparent surfaces split a ray in a reflected one and a refracted one
+struct Ray {{
+    vec3 origin;
+    vec3 direction;
+    // How much of the final color this ray is responsible for
+    vec3 weight;
+    // Is this ray travelling inside of a transparent material
+    bool inside;
+    // Number of surfaces that were hit before this ray
+    int depth;
+    // Number of reflections this ray made while inside of a transparent material
+    int internalBounces;
+}};
+
+// Marches until a surface is hit. Inside of a transparent material the SDF is negative, so we march on its opposite.
+bool marchRay(Ray ray, out CollisionInfo collision) {{
+    float total_dist = 0.0;
+    for (int i = 0; i < max_steps; i++) {{
+        vec3 p = ray.origin + ray.direction * total_dist;
+        float dist = ray.inside ? -sdf_scene(p) : sdf_scene(p);
+
+        if (dist <= SURF_DIST) {{
+            collision = getCollision(p, ray.direction);
+            collision.hit = true;
+            // Make the normal face the ray, whichever side of the surface it comes from
+            if (ray.inside) {{
+                collision.surfaceNormal = -collision.surfaceNormal;
+            }}
+            return true;
+        }}
+
+        total_dist += dist;
+
+        if (total_dist >= max_dist) {{
+            break;
+        }}
+    }}
+    return false;
+}}
+
+vec3 raymarch(vec3 ro, vec3 rd) {{
+    vec3 bgColor = vec3(0.21, 0.27, 0.31);
     vec3 finalColor = vec3(0.0);
-    vec3 remaining = vec3(1.0);
 
     vec3 ambientRadiance = vec3(0.03);
 
-    for (int i = 0; i < max_reflection; i++) {{
-        // If this bounce missed everything, add the sky color multiplied
-        // by the current light throughput, and terminate.
-        if (!collision[i].hit) {{
-            finalColor += remaining * bgColor;
-            break;
+    Ray stack[RAY_STACK_SIZE_CAP];
+    int stackLimit = min(ray_stack_size, RAY_STACK_SIZE_CAP);
+    int stackSize = 0;
+    stack[stackSize++] = Ray(ro, rd, vec3(1.0), false, 0, 0);
+
+    for (int traced = 0; traced < min(max_rays, MAX_RAYS_CAP) && stackSize > 0; traced++) {{
+        Ray ray = stack[--stackSize];
+        CollisionInfo collision;
+
+        // If this ray missed everything, add the sky color multiplied
+        // by the light it carries, and move on to the next ray.
+        if (!marchRay(ray, collision)) {{
+            finalColor += ray.weight * bgColor;
+            continue;
         }}
 
-        Material mat = MATERIAL_LIST[collision[i].materialId];
-        vec3 N =collision[i].surfaceNormal;
-        vec3 V =collision[i].viewDir;
+        Material mat = MATERIAL_LIST[collision.materialId];
+        vec3 N = collision.surfaceNormal;
+        vec3 V = collision.viewDir;
+        float T = mat.transmission;
 
-        // 4% reflectance seems to be a common value for dielectric materials so we use that as base.
-        //water is around 0.02,glass/plastic around 0.04, dense glass 0.05. If I end up really tweaking the values, maybe I'll use 0.2.
-        //
-        vec3 F0 = mix(vec3(0.04), mat.albedo, mat.metallic);
-        vec3 direct = directLighting(mat, collision[i], F0);
+        // Dielectric reflectance at normal incidence comes from the index of refraction (about 4% for glass and plastic, 2% for water).
+        vec3 F0 = mix(vec3(iorToF0(mat.ior)), mat.albedo, mat.metallic);
+        vec3 direct = directLighting(mat, collision, F0);
         vec3 ambient = ambientRadiance * mat.albedo * (1.0 - mat.metallic);
-        vec3 surfaceColor = direct + ambient + mat.emission;
-        finalColor += remaining * surfaceColor;
-        vec3 F = fresnelSchlick(max(dot(N, V), 0.0), F0);
-        remaining *= mix(F, mat.albedo * F, mat.metallic) * (1.0 - mat.roughness);
+        // The part of the light that goes through the surface doesn't get scattered by it
+        finalColor += ray.weight * ((1.0 - T) * (direct + ambient) + mat.emission);
 
-        // If there is not enough light remaining for the ray we stop there
-        if (dot(remaining, remaining) < 0.0001) {{
-            break;
+        vec3 F = fresnelSchlick(max(dot(N, V), 0.0), F0);
+        vec3 reflectWeight = mix(F, mat.albedo * F, mat.metallic) * (1.0 - mat.roughness);
+        vec3 refractWeight = vec3(0.0);
+        vec3 refractDir = vec3(0.0);
+        vec3 reflectDir = reflect(ray.direction, N);
+        if (T > 0.0) {{
+            // Rough glass scatters the rays, using a random microfacet normal
+            vec3 Nm = roughNormal(N, mat.roughness, ray.direction);
+            float Fd = dielectricFresnel(ray.direction, Nm, mat.ior, ray.inside, refractDir);
+            if (Fd < 1.0 && dot(refractDir, N) >= 0.0) {{
+                // the microfacet sent it the wrong way
+                Nm = N;
+                Fd = dielectricFresnel(ray.direction, N, mat.ior, ray.inside, refractDir);
+            }}
+            reflectDir = reflect(ray.direction, Nm);
+            if (dot(reflectDir, N) <= 0.0) {{
+                reflectDir = reflect(ray.direction, N);
+            }}
+            reflectWeight = mix(reflectWeight, vec3(Fd), T);
+            refractWeight = T * (1.0 - Fd) * mat.albedo;
+        }}
+
+        if (ray.depth + 1 >= max_reflection) {{
+            continue;
+        }}
+
+        // If there is not enough light left for a ray we drop it
+        vec3 reflected = ray.weight * reflectWeight;
+        bool tooManyInternalBounces = ray.inside && ray.internalBounces >= MAX_INTERNAL_BOUNCES;
+        if (!tooManyInternalBounces && dot(reflected, reflected) >= MIN_RAY_WEIGHT * MIN_RAY_WEIGHT && stackSize < stackLimit) {{
+            stack[stackSize++] = Ray(collision.hitPoint + N * NUDGE_AFTER_BOUNCE, reflectDir, reflected, ray.inside, ray.depth + 1, ray.inside ? ray.internalBounces + 1 : 0);
+        }}
+        vec3 refracted = ray.weight * refractWeight;
+        if (dot(refracted, refracted) >= MIN_RAY_WEIGHT * MIN_RAY_WEIGHT && stackSize < stackLimit) {{
+            // Cross the surface, further than a bounce would so we don't hit it again
+            stack[stackSize++] = Ray(collision.hitPoint - N * NUDGE_AFTER_REFRACT, refractDir, refracted, !ray.inside, ray.depth + 1, ray.internalBounces);
         }}
     }}
 
     return finalColor;
 }}
 
-vec3 raymarch(vec3 ro, vec3 rd) {{
-    CollisionInfo collision[MAX_REFLECTION_CAP];
-
-    for (int j = 0; j < max_reflection; j++) {{
-        collision[j].hit = false;
-    }}
-
-    for (int reflection = 0; reflection < max_reflection; reflection++) {{
-        bool hitThisBounce = false;
-        float total_dist = 0.0;
-
-        for (int i = 0; i < max_steps; i++) {{
-            vec3 p = ro + rd * total_dist;
-            float dist = sdf_scene(p);
-
-            if (dist <= SURF_DIST) {{
-                collision[reflection] = getCollision(p, rd);
-                collision[reflection].hit = true;
-                hitThisBounce = true;
-
-                rd = reflect(rd, collision[reflection].surfaceNormal);
-                ro = p + collision[reflection].surfaceNormal * NUDGE_AFTER_BOUNCE;
-                break;
-            }}
-
-            total_dist += dist;
-
-            if (total_dist >= max_dist) {{
-                break;
-            }}
-        }}
-
-        if (!hitThisBounce) {{
-            break;
-        }}
-    }}
-
-    return calculateColor(collision, vec3(0.21, 0.27, 0.31));
-}}
-
 void main() {{
+    rngState = pcgHash(uint(gl_FragCoord.x) + uint(gl_FragCoord.y) * uint(screen_size.x));
     vec2 uv = (gl_FragCoord.xy - 0.5 * screen_size) / screen_size.y;
 
     vec3 ray_origin = camera_position;
