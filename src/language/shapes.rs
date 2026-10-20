@@ -19,13 +19,14 @@ use crate::{
             DefaultValue, Definition, DefinitionBody, Function, ParamType, Parameter,
             bind_arguments, evaluate_body, kind_name, param_value_glsl,
         },
-        glsl_functions, optimize,
+        glsl_functions,
         parser::{Arg, DefKind, Expr},
         resolve::Namespace,
         values::{
             Evaluable, MAX_INLINE_DEPTH, Vec3, constant_floats, expand_arguments, expand_functions,
         },
     },
+    precompute::optimize,
 };
 
 /// What an expression of shapes and objects gives
@@ -37,12 +38,6 @@ pub enum Value {
     /// An `object` definition can have several outputs
     Objects(Vec<SceneItem>),
 }
-
-const SMOOTH_UNION: &str = "float sdf_smooth_union(float a, float b, float k) {
-    k = max(k, 0.000001);
-    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-    return mix(b, a, h) - k * h * (1.0 - h);
-}";
 
 /// Builds all the objects of a scene. Shapes need a material to be shown, so they are errors.
 pub fn evaluate_scene(definition: &Definition, namespace: &Namespace) -> Result<Scene> {
@@ -164,16 +159,24 @@ fn depends_on_ray(expr: &Expr) -> bool {
 }
 
 /// Evaluates the call of a shape or an object: a definition of the namespace, or one of the built-in
-/// `union`, `union_smooth`, `PointLight` and `SphereLight`.
+/// `union`, `PointLight` and `SphereLight`.
 fn call(path: &[String], args: &[Arg], namespace: &Namespace, depth: usize) -> Result<Value> {
     if let Some((definition, definition_namespace)) = namespace.resolve_in::<Definition>(path)? {
+        // `union_smooth(a, b, k)` is `a.union_smooth(b, k)`
+        if definition_namespace.is_std() && definition.name == "union_smooth" {
+            let [receiver, rest @ ..] = args else {
+                bail!("in `union_smooth`: it takes 3 arguments (shape, shape, smoothness), got 0");
+            };
+            let receiver = evaluate(&receiver.value, namespace, depth + 1)?;
+            return modify(receiver, path, rest, namespace, depth);
+        }
         let args = expand_arguments(args, namespace, depth)?;
         return call_definition(definition, definition_namespace, &args, depth)
             .with_context(|| format!("in {} `{}`", kind_name(definition.kind), definition.name));
     }
     match path {
-        [name] if name == "union" || name == "union_smooth" => {
-            union(name, args, namespace, depth).with_context(|| format!("in `{name}`"))
+        [name] if name == "union" => {
+            union(args, namespace, depth).with_context(|| format!("in `{name}`"))
         }
         [name] if name == "PointLight" || name == "SphereLight" => {
             let args = expand_arguments(args, namespace, depth)?;
@@ -308,71 +311,34 @@ fn glsl_shape(
     ))
 }
 
-/// `union(a, b, ...)` and `union_smooth(a, b, smoothness)`
-fn union(name: &str, args: &[Arg], namespace: &Namespace, depth: usize) -> Result<Value> {
+/// `union(a, b, ...)`. The smooth union is `union_smooth` in the standard library.
+fn union(args: &[Arg], namespace: &Namespace, depth: usize) -> Result<Value> {
     if let Some(named) = args.iter().find_map(|a| a.name.as_ref()) {
         bail!("it does not take named arguments (`{named}:`)");
     }
-    let smooth = name == "union_smooth";
-    if smooth && args.len() != 3 {
-        bail!(
-            "it takes 3 arguments (shape, shape, smoothness), got {}",
-            args.len()
-        );
-    }
-    if !smooth && args.len() < 2 {
+    if args.len() < 2 {
         bail!("it takes at least 2 shapes, got {}", args.len());
     }
-    let shape_args = if smooth { &args[..2] } else { args };
     let mut shapes = Vec::new();
-    for arg in shape_args {
+    for arg in args {
         match evaluate(&arg.value, namespace, depth + 1)? {
             Value::Shape(shape) => shapes.push(shape),
             Value::Objects(_) | Value::Light(_) => bail!("it combines shapes, not objects"),
         }
     }
-    let merged = shapes
+    let bound = shapes
         .iter()
         .map(Shape::bound)
         .reduce(Bound::merge)
         .unwrap_or(Bound::Unbounded);
-    let bound = if smooth {
-        // the smooth union bulges by less than the smoothness
-        match expand_functions(&args[2].value, namespace, 0)
-            .ok()
-            .and_then(|k| constant_floats(&k, 1).ok())
-        {
-            Some(k) => merged.grown(k[0].abs()),
-            None => Bound::Unbounded,
-        }
-    } else {
-        merged
-    };
-    let shape = if smooth {
-        let k = Evaluable::<f32>::from_expr(&args[2].value, namespace)
-            .context("invalid smoothness")?
-            .to_glsl();
-        Shape::combine(
-            "union_smooth",
-            &shapes,
-            vec![("sdf_smooth_union".to_string(), SMOOTH_UNION.to_string())],
-            |e| {
-                format!(
-                    "return sdf_smooth_union({}(ray), {}(ray), {k});",
-                    e[0], e[1]
-                )
-            },
-        )
-    } else {
-        Shape::combine("union", &shapes, Vec::new(), |entries| {
-            let nested = entries
-                .iter()
-                .map(|e| format!("{e}(ray)"))
-                .reduce(|a, b| format!("min({a}, {b})"))
-                .unwrap();
-            format!("return {nested};")
-        })
-    };
+    let shape = Shape::combine("union", &shapes, Vec::new(), |entries| {
+        let nested = entries
+            .iter()
+            .map(|e| format!("{e}(ray)"))
+            .reduce(|a, b| format!("min({a}, {b})"))
+            .unwrap();
+        format!("return {nested};")
+    });
     Ok(Value::Shape(shape.with_bound(bound)))
 }
 
@@ -535,6 +501,21 @@ fn shape_modifier(
                 .map(Shape::bound)
                 .reduce(Bound::tightest)
                 .unwrap(),
+            // the smooth union bulges by less than the smoothness
+            "union_smooth" => {
+                let merged = shapes
+                    .iter()
+                    .map(Shape::bound)
+                    .reduce(Bound::merge)
+                    .unwrap();
+                match expand_functions(&scope["smoothness"], caller_namespace, 0)
+                    .ok()
+                    .and_then(|k| constant_floats(&k, 1).ok())
+                {
+                    Some(k) => merged.grown(k[0].abs()),
+                    None => Bound::Unbounded,
+                }
+            }
             _ => Bound::Unbounded,
         }
     } else {
@@ -646,7 +627,7 @@ mod tests {
             .into_iter()
             .map(|h| h.1)
             .collect();
-        assert!(helpers.contains("sdf_smooth_union"), "{helpers}");
+        assert!(helpers.contains("float sdf_modified_"), "{helpers}");
         // the diameter (1) became a radius (1 / 2), computed here
         assert!(helpers.contains("- 0.5)"), "{helpers}");
         // the Sphere of the stdlib is a float that depends on the ray

@@ -13,6 +13,7 @@ extern crate glium;
 mod fragment_shader_builder;
 mod graphical_types;
 mod language;
+mod precompute;
 mod ui;
 
 /// Raymarcher

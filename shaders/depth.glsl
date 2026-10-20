@@ -59,45 +59,6 @@ vec3 rotateVector(vec3 vec) {{
     return camera_rotation_mat * vec;
 }}
 
-float smoothMerge(float shapeA, float shapeB, float k) {{
-    float h = clamp(0.5 + 0.5 * (shapeB - shapeA) / k, 0.0, 1.0);
-    return mix(shapeB, shapeA, h) - k * h * (1.0 - h);
-}}
-
-vec3 reflectVector(vec3 Ri, vec3 Normal) {{
-    return Ri - 2.0 * dot(Ri, Normal) * Normal;
-}}
-
-uint rngState = 0;
-uint pcgHash(uint inputVal) {{
-    uint state = inputVal * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}}
-
-float randomFloat() {{
-    rngState = pcgHash(rngState);
-    return float(rngState) / 4294967295.0;
-}}
-
-vec3 cosineWeightedSample(vec3 N) {{
-    float u1 = randomFloat();
-    float u2 = randomFloat();
-
-    float r = sqrt(u1);
-    float theta = 2.0 * PI * u2;
-
-    float x = r * cos(theta);
-    float y = r * sin(theta);
-    float z = sqrt(max(0.0, 1.0 - u1));
-
-    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-    vec3 tangent = normalize(cross(up, N));
-    vec3 bitangent = cross(N, tangent);
-
-    return normalize(tangent * x + bitangent * y + N * z);
-}}
-
 // A distance function per object
 {scene_objects_function_definition}
 

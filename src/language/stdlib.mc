@@ -69,3 +69,11 @@ transformer intersect(shape a, shape b) {
 transformer subtract(shape a, shape cutter) {
     output: max(a, 0 - cutter)
 }
+
+// Merges the two shapes, rounding the junction by up to `smoothness`: `Box().union_smooth(Sphere(), 0.3)`,
+// or `union_smooth(Box(), Sphere(), 0.3)`
+transformer union_smooth(shape a, shape b, float smoothness) {
+    let k = max(smoothness, 0.000001)
+    let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    output: mix(b, a, h) - k * h * (1.0 - h)
+}

@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::language::{
-    optimize,
     parser::{self, Arg, Body, DefBody, DefKind, Expr, FunctionDef},
     values::{IsElementaryType, Vec2, Vec3, Vec4},
 };
@@ -23,6 +22,7 @@ use crate::{
         resolve::Namespace,
         values::{Evaluable, constant_floats, expand_functions},
     },
+    precompute::optimize,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

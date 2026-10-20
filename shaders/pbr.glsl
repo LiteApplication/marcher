@@ -73,15 +73,6 @@ vec3 rotateVector(vec3 vec) {{
     return camera_rotation_mat * vec;
 }}
 
-float smoothMerge(float shapeA, float shapeB, float k) {{
-    float h = clamp(0.5 + 0.5 * (shapeB - shapeA) / k, 0.0, 1.0);
-    return mix(shapeB, shapeA, h) - k * h * (1.0 - h);
-}}
-
-vec3 reflectVector(vec3 Ri, vec3 Normal) {{
-    return Ri - 2.0 * dot(Ri, Normal) * Normal;
-}}
-
 uint rngState = 0;
 uint pcgHash(uint inputVal) {{
     uint state = inputVal * 747796405u + 2891336453u;

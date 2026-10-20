@@ -209,7 +209,7 @@ impl<T: IsElementaryType> Evaluable<T> {
         }
         let expr = expand_functions(expr, namespace, 0)?;
         check_variables(&expr, variables)?;
-        let expr = crate::language::optimize::fold(&expr);
+        let expr = crate::precompute::optimize::fold(&expr);
         // In a float, `1 / 2` must not be an integer division
         let ints_as_floats = T::glsl_type() == "float";
         Ok(match &expr {
