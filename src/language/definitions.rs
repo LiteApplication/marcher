@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::language::{
+    optimize,
     parser::{self, Arg, Body, DefBody, DefKind, Expr, FunctionDef},
     values::{IsElementaryType, Vec2, Vec3, Vec4},
 };
@@ -400,9 +401,22 @@ impl Definition {
                     scope.insert(ray.name.clone(), Expr::Path(vec!["ray".to_string()]));
                 }
                 let output = evaluate_body(body, scope).remove(0);
-                Evaluable::<Vec3>::from_expr(&output, namespace)
-                    .with_context(context)?
-                    .to_glsl()
+                let evaluable =
+                    Evaluable::<Vec3>::from_expr(&output, namespace).with_context(context)?;
+                // A sub-expression used several times (like `around_z` of `rotate`) is computed once,
+                // in a function of its own since a transformation is an expression
+                let expanded = expand_functions(&output, namespace, 0).with_context(context)?;
+                let body = optimize::optimized_body(&expanded, &[("ray", 3)])?;
+                if body.starts_with("return ") {
+                    evaluable.to_glsl()
+                } else {
+                    let name = format!("transform_{}_{}", self.name, get_new_id());
+                    let function = format!("vec3 {name}(vec3 ray) {{\n    {body}\n}}");
+                    return Ok(RayTransformation::with_functions(
+                        format!("{name}(ray)"),
+                        vec![(name, function)],
+                    ));
+                }
             }
             DefinitionBody::Glsl(code) => {
                 let mut values = HashMap::new();
