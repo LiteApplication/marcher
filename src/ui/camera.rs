@@ -28,6 +28,28 @@ impl Camera {
         }
     }
 
+    /// A camera at `position`, looking at `target`.
+    /// If both are the same point, the default orientation is kept.
+    pub(crate) fn looking_at(position: [f32; 3], target: [f32; 3]) -> Self {
+        let mut camera = Camera::new();
+        camera.position = position;
+        let d = [
+            target[0] - position[0],
+            target[1] - position[1],
+            target[2] - position[2],
+        ];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > f32::EPSILON {
+            // Inverse of the forward vector (-cp*sy, sp, -cp*cy)
+            let max_pitch = (PI / 2.0) * (1.0 - PITCH_MAX);
+            camera.rotation[0] = (d[1] / len).asin().clamp(-max_pitch, max_pitch);
+            if d[0] != 0.0 || d[2] != 0.0 {
+                camera.rotation[1] = (-d[0]).atan2(-d[2]);
+            }
+        }
+        camera
+    }
+
     /// Turning on a plane passing through Y
     pub fn _pitch(&self) -> f32 {
         self.rotation[0]

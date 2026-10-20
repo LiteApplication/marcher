@@ -1,8 +1,9 @@
 mod camera;
+pub(crate) use camera::Camera;
 mod settings;
 
 use super::fragment_shader_builder::FragmentBuilder;
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 use glium::{
     Surface, VertexBuffer,
@@ -11,7 +12,7 @@ use glium::{
         application::ApplicationHandler,
         dpi::PhysicalPosition,
         event::{DeviceEvent, ElementState, KeyEvent, WindowEvent},
-        event_loop::EventLoop,
+        event_loop::{ActiveEventLoop, EventLoop},
         keyboard::{KeyCode, PhysicalKey::Code},
         window::{self, Window},
     },
@@ -45,12 +46,20 @@ pub(crate) struct Application {
     last_cursor_position: PhysicalPosition<f32>,
     start_time: Instant,
     last_frame: Instant,
+    /// Where to save the first frame, if requested; cleared once saved
+    screenshot: Option<PathBuf>,
 }
 
 impl Application {
+    /// Creates the window, compiles the shaders of the `fragment_builder` and sets up imgui.
+    /// The app starts on the shader called `shader` (an error lists the available ones if it doesn't exist),
+    /// with the given `camera`. If `screenshot` is set, the first frame is saved there and the app exits.
     pub fn build(
         event_loop: &EventLoop<()>,
         fragment_builder: impl FragmentBuilder,
+        camera: camera::Camera,
+        screenshot: Option<PathBuf>,
+        shader: &str,
     ) -> Result<Application> {
         //let (window, display) =
         //    glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
@@ -72,17 +81,13 @@ impl Application {
         let shaders = Self::init_shaders(&display, fragment_builder)
             .context("could not initialize the shaders")?;
 
-        // The shader to start with can be given as the first argument
-        let current_shader = match std::env::args().nth(1) {
-            Some(wanted) => shaders
-                .iter()
-                .position(|(name, ..)| *name == wanted)
-                .with_context(|| {
-                    let names: Vec<_> = shaders.iter().map(|(name, ..)| *name).collect();
-                    format!("unknown shader {wanted:?}, available: {names:?}")
-                })?,
-            None => 0,
-        };
+        let current_shader = shaders
+            .iter()
+            .position(|(name, ..)| *name == shader)
+            .with_context(|| {
+                let names: Vec<_> = shaders.iter().map(|(name, ..)| *name).collect();
+                format!("unknown shader {shader:?}, available: {names:?}")
+            })?;
 
         let mut imgui = imgui::Context::create();
         imgui.set_ini_filename(None);
@@ -90,7 +95,6 @@ impl Application {
         platform.attach_window(imgui.io_mut(), &window, HiDpiMode::Default);
         let renderer = imgui_glium_renderer::Renderer::new(&mut imgui, &display)
             .context("could not create the imgui renderer")?;
-        let camera = camera::Camera::new();
 
         Ok(Application {
             window,
@@ -107,6 +111,7 @@ impl Application {
             last_cursor_position: PhysicalPosition { x: 0.0, y: 0.0 },
             start_time: Instant::now(),
             last_frame: Instant::now(),
+            screenshot,
         })
     }
 
@@ -180,7 +185,9 @@ impl Application {
         self.window.set_cursor_visible(self.show_ui);
     }
 
-    fn redraw(&mut self) {
+    /// Moves the camera from the pressed keys, then draws one frame (the shader and the imgui settings).
+    /// If a screenshot was requested, it is taken before presenting the frame, saved, and the event loop exits.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         // Time since the previous frame, so movement speed doesn't depend on the frame rate
         let now = Instant::now();
         // Clamped so a long stall (e.g. a shader recompile) doesn't teleport the camera
@@ -190,25 +197,19 @@ impl Application {
         // Let's start with input handling
 
         if self.is_pressed(glium::winit::keyboard::KeyCode::KeyW) {
-            self.camera
-                .move_in_direction(MovementDirection::Front, dt);
+            self.camera.move_in_direction(MovementDirection::Front, dt);
         } else if self.is_pressed(glium::winit::keyboard::KeyCode::KeyS) {
-            self.camera
-                .move_in_direction(MovementDirection::Back, dt);
+            self.camera.move_in_direction(MovementDirection::Back, dt);
         }
         if self.is_pressed(glium::winit::keyboard::KeyCode::KeyA) {
-            self.camera
-                .move_in_direction(MovementDirection::Left, dt);
+            self.camera.move_in_direction(MovementDirection::Left, dt);
         } else if self.is_pressed(glium::winit::keyboard::KeyCode::KeyD) {
-            self.camera
-                .move_in_direction(MovementDirection::Right, dt);
+            self.camera.move_in_direction(MovementDirection::Right, dt);
         }
         if self.is_pressed(glium::winit::keyboard::KeyCode::Space) {
-            self.camera
-                .move_in_direction(MovementDirection::Up, dt);
+            self.camera.move_in_direction(MovementDirection::Up, dt);
         } else if self.is_pressed(glium::winit::keyboard::KeyCode::ShiftLeft) {
-            self.camera
-                .move_in_direction(MovementDirection::Down, dt);
+            self.camera.move_in_direction(MovementDirection::Down, dt);
         }
 
         // Then we draw the frame
@@ -229,7 +230,8 @@ impl Application {
                     screen_size: screen_size,
                     camera_position: self.camera.get_position(),
                     camera_rotation_mat: self.camera.get_rotation_matrix(),
-                    seed_time: self.start_time.elapsed().as_millis() as u32 // i don't care if it wraps around
+                    // SAFETY : i don't care if it wraps around
+                    seed_time: self.start_time.elapsed().as_millis() as u32
                     },
                     settings,
                 },
@@ -261,7 +263,48 @@ impl Application {
             }
         }
 
+        // The front buffer is not reliable right after the first swap, so copy the back buffer before presenting it
+        let screenshot = match self.screenshot.take() {
+            Some(path) => Some((path, self.capture(&frame, width, height)?)),
+            None => None,
+        };
+
         frame.finish().unwrap();
+
+        if let Some((path, image)) = screenshot {
+            // OpenGL's origin is the bottom-left corner
+            image::DynamicImage::ImageRgba8(image)
+                .flipv()
+                .save(&path)
+                .with_context(|| format!("unable to save the screenshot to {}", path.display()))?;
+            event_loop.exit();
+        }
+        Ok(())
+    }
+
+    /// Copies what has been drawn on the frame so far
+    fn capture(&self, frame: &glium::Frame, width: u32, height: u32) -> Result<image::RgbaImage> {
+        let texture = glium::Texture2d::empty(&self.display, width, height)
+            .context("unable to create the screenshot texture")?;
+        frame.blit_color(
+            &glium::Rect {
+                left: 0,
+                bottom: 0,
+                width,
+                height,
+            },
+            &texture.as_surface(),
+            &glium::BlitTarget {
+                left: 0,
+                bottom: 0,
+                width: width as i32,
+                height: height as i32,
+            },
+            glium::uniforms::MagnifySamplerFilter::Nearest,
+        );
+        let raw: glium::texture::RawImage2d<'_, u8> = texture.read();
+        image::ImageBuffer::from_raw(raw.width, raw.height, raw.data.into_owned())
+            .context("screenshot size does not match its dimensions")
     }
 }
 
@@ -309,7 +352,7 @@ impl ApplicationHandler for Application {
                 self.display.resize(window_size.into());
             }
             WindowEvent::RedrawRequested => {
-                self.redraw();
+                self.redraw(event_loop).expect("unable to render the frame");
             }
             WindowEvent::KeyboardInput { event, .. } => match event {
                 KeyEvent {

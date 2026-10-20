@@ -19,6 +19,13 @@
 #define MAX_INTERNAL_BOUNCES 2
 // Rays carrying less light than this are dropped
 #define MIN_RAY_WEIGHT 0.1
+// Rays carrying less light than this don't trace shadows, their surface is considered lit
+#define MIN_SHADOW_WEIGHT 0.05
+// Most steps of a shadow ray, for the first surface seen by the camera and for the following ones
+#define SHADOW_STEPS 128
+#define SHADOW_STEPS_SECONDARY 48
+#define LARGE_SHADOW_STEPS 256
+#define LARGE_SHADOW_STEPS_SECONDARY 96
 // Most rays waiting to be traced, and most rays traced for a pixel. The stack's size must be known at compile time, so the matching uniforms are clamped to these.
 #define RAY_STACK_SIZE_CAP 8
 #define MAX_RAYS_CAP 40
@@ -30,9 +37,15 @@ uniform int max_rays;
 uniform int ray_stack_size;
 // The emissive spheres of the scene, used as lights (NUM_LIGHTS and the LIGHT_* arrays)
 {lights_definition}
+// A sphere that contains everything that can throw a shadow (SCENE_BOUNDED tells if it is known)
+{scene_bounds_definition}
 uniform float shadow_softness;
 // Scales the power of all the lights
 uniform float light_power;
+// Hour of the day in [0, 24): the sun rises at 6 (+x), is at its highest at 12 and sets at 18 (-x)
+uniform float time_of_day;
+// Scales the power of the sun, the directional light
+uniform float sun_intensity;
 uniform vec3 camera_position;
 uniform mat3 camera_rotation_mat;
 uniform vec2 screen_size;
@@ -248,10 +261,11 @@ vec3 evaluateBRDF(Material mat,vec3 N,vec3 V, vec3 lightDir,vec3 lightRadiance, 
 
 // Soft shadow from the SDF, returns 0 when fully shadowed and 1 when fully lit.
 // The smaller the SDF gets relative to the distance travelled, the closer we are to an edge.
-float softShadow(vec3 ro, vec3 rd, float maxT) {{
+// maxSteps is the most steps the shadow ray can take, fewer is cheaper but can cut long shadows short.
+float softShadow(vec3 ro, vec3 rd, float maxT, int maxSteps) {{
     float lit = 1.0;
     float t = NUDGE_AFTER_BOUNCE;
-    for (int i = 0; i < 128 && t < maxT; i++) {{
+    for (int i = 0; i < maxSteps && t < maxT; i++) {{
         float h = sdf_scene(ro + rd * t);
         if (h <= SURF_DIST) {{
             return 0.0;
@@ -265,10 +279,11 @@ float softShadow(vec3 ro, vec3 rd, float maxT) {{
 // Soft shadow for a light with a size, from https://iquilezles.org/articles/rmshadows/ ("inner penumbra" version).
 // w is the size of the light as seen from the surface (radius / distance). The march also goes through occluders,
 // which gives the inner part of the penumbra, and the result is remapped with a smoothstep from [-1, 1] to [0, 1].
-float softShadowLarge(vec3 ro, vec3 rd, float maxT, float w) {{
+// maxSteps is the most steps the shadow ray can take, see softShadow.
+float softShadowLarge(vec3 ro, vec3 rd, float maxT, float w, int maxSteps) {{
     float res = 1.0;
     float t = NUDGE_AFTER_BOUNCE;
-    for (int i = 0; i < 256 && t < maxT; i++) {{
+    for (int i = 0; i < maxSteps && t < maxT; i++) {{
         float h = sdf_scene(ro + rd * t);
         res = min(res, h / (w * t));
         t += clamp(h, 0.005, 0.5);
@@ -292,9 +307,85 @@ float largeLightMaxDist(float distToLight, float lightRadius) {{
     return distToLight * (distToLight - lightRadius) / (distToLight + lightRadius);
 }}
 
+// Direction pointing towards the sun
+vec3 sunDirection() {{
+    float angle = (time_of_day - 6.0) / 24.0 * 2.0 * PI;
+    return normalize(vec3(cos(angle), sin(angle), 0.3));
+}}
+
+// How much of the daylight there is, 0 at night and 1 in the day
+float dayAmount(vec3 sunDir) {{
+    return smoothstep(-0.1, 0.25, sunDir.y);
+}}
+
+// Color of the sunlight: orange close to the horizon, whiter higher up, and gone once the sun is down
+vec3 sunColor(vec3 sunDir) {{
+    vec3 tint = mix(vec3(1.0, 0.4, 0.12), vec3(1.0, 0.95, 0.85), smoothstep(0.0, 0.5, sunDir.y));
+    return tint * smoothstep(-0.05, 0.1, sunDir.y);
+}}
+
+// Color of the sky in a direction, with a gradient, a glow around the sun at dusk and dawn, and the sun itself
+// taken from an old project
+vec3 skyColor(vec3 rd) {{
+    vec3 sunDir = sunDirection();
+    float day = dayAmount(sunDir);
+    float h = pow(clamp(rd.y, 0.0, 1.0), 0.5);
+    vec3 daySky = mix(vec3(0.6, 0.75, 0.9), vec3(0.2, 0.42, 0.85), h);
+    vec3 nightSky = mix(vec3(0.03, 0.04, 0.08), vec3(0.005, 0.008, 0.025), h);
+    vec3 sky = mix(nightSky, daySky, day);
+
+    float towardsSun = max(dot(rd, sunDir), 0.0);
+    float twilight = 1.0 - smoothstep(0.0, 0.4, abs(sunDir.y));
+    sky += vec3(1.0, 0.4, 0.15) * pow(towardsSun, 6.0) * twilight * 0.8;
+    if (sunDir.y > -0.05) {{
+        sky += sunColor(sunDir) * smoothstep(0.9995, 0.9998, towardsSun) * 10.0;
+    }}
+    return sky;
+}}
+
+// Light coming from the whole sky: bright and bluish in the day, a dim moonlit blue at night,
+// and warmer at dusk and dawn
+vec3 ambientLight() {{
+    vec3 sunDir = sunDirection();
+    float day = dayAmount(sunDir);
+    float twilight = 1.0 - smoothstep(0.0, 0.4, abs(sunDir.y));
+    vec3 dayAmbient = vec3(0.6, 0.75, 0.95) * 0.2;
+    vec3 nightAmbient = vec3(0.1, 0.13, 0.25) * 0.03;
+    vec3 ambient = mix(nightAmbient, dayAmbient, day);
+    ambient += vec3(1.0, 0.5, 0.25) * 0.04 * twilight * day;
+    return ambient;
+}}
+
+// How far a shadow ray going from ro towards rd can meet something: no further than the far side of the scene
+float shadowRayLength(vec3 ro, vec3 rd) {{
+#if SCENE_BOUNDED
+    return min(max_dist, max(dot(SCENE_CENTER - ro, rd) + SCENE_RADIUS, 0.0));
+#else
+    return max_dist;
+#endif
+}}
+
+// Light of the sun reaching the surface, it is far enough for its rays to be parallel.
+// `traceShadows` is false when the shadow doesn't matter enough to be worth tracing.
+vec3 sunLighting(Material mat, CollisionInfo hit, vec3 F0, bool traceShadows, int shadowSteps) {{
+    vec3 sunDir = sunDirection();
+    vec3 radiance = sunColor(sunDir) * sun_intensity;
+    if (dot(hit.surfaceNormal, sunDir) <= 0.0 || dot(radiance, radiance) == 0.0) {{
+        return vec3(0.0);
+    }}
+    vec3 shadowOrigin = hit.hitPoint + hit.surfaceNormal * NUDGE_AFTER_BOUNCE;
+    float visibility = traceShadows ? softShadow(shadowOrigin, sunDir, shadowRayLength(shadowOrigin, sunDir), shadowSteps) : 1.0;
+    return visibility * evaluateBRDF(mat, hit.surfaceNormal, hit.viewDir, sunDir, radiance, F0);
+}}
+
 // Light of every point light reaching the surface, with inverse square falloff and shadows
-vec3 directLighting(Material mat, CollisionInfo hit, vec3 F0) {{
-    vec3 total = vec3(0.0);
+// `weight` is how much of the final color the ray that hit the surface is responsible for, and `depth` the number of surfaces it hit before
+vec3 directLighting(Material mat, CollisionInfo hit, vec3 F0, vec3 weight, int depth) {{
+    bool traceShadows = max(weight.x, max(weight.y, weight.z)) >= MIN_SHADOW_WEIGHT;
+    bool secondary = depth > 0;
+    int shadowSteps = secondary ? SHADOW_STEPS_SECONDARY : SHADOW_STEPS;
+    int largeShadowSteps = secondary ? LARGE_SHADOW_STEPS_SECONDARY : LARGE_SHADOW_STEPS;
+    vec3 total = sunLighting(mat, hit, F0, traceShadows, shadowSteps);
     for (int l = 0; l < NUM_LIGHTS; l++) {{
         vec3 toLight = LIGHT_POSITIONS[l] - hit.hitPoint;
         float distToLight = length(toLight);
@@ -303,14 +394,17 @@ vec3 directLighting(Material mat, CollisionInfo hit, vec3 F0) {{
             continue;
         }}
         // The light is a sphere of radiance LIGHT_EMISSIONS, seen from afar its intensity is that radiance times its projected area
-        float lightArea = PI * LIGHT_RADII[l] * LIGHT_RADII[l];
+        // A point light (radius 0) has no area, its emission is its intensity
+        float lightArea = LIGHT_RADII[l] > 0.0 ? PI * LIGHT_RADII[l] * LIGHT_RADII[l] : 1.0;
         vec3 radiance = LIGHT_EMISSIONS[l] * lightArea * light_power / (distToLight * distToLight);
         vec3 shadowOrigin = hit.hitPoint + hit.surfaceNormal * NUDGE_AFTER_BOUNCE;
-        float visibility;
-        if (LIGHT_RADII[l] > 0.0) {{
-            visibility = softShadowLarge(shadowOrigin, lightDir, largeLightMaxDist(distToLight, LIGHT_RADII[l]), LIGHT_RADII[l] / distToLight);
+        float visibility = 1.0;
+        if (!traceShadows) {{
+            // not worth a shadow ray
+        }} else if (LIGHT_RADII[l] > 0.0) {{
+            visibility = softShadowLarge(shadowOrigin, lightDir, largeLightMaxDist(distToLight, LIGHT_RADII[l]), LIGHT_RADII[l] / distToLight, largeShadowSteps);
         }} else {{
-            visibility = softShadow(shadowOrigin, lightDir, shadowMaxDist(distToLight, LIGHT_RADII[l]));
+            visibility = softShadow(shadowOrigin, lightDir, shadowMaxDist(distToLight, LIGHT_RADII[l]), shadowSteps);
         }}
         if (visibility > 0.0) {{
             total += visibility * evaluateBRDF(mat, hit.surfaceNormal, hit.viewDir, lightDir, radiance, F0);
@@ -360,10 +454,10 @@ bool marchRay(Ray ray, out CollisionInfo collision) {{
 }}
 
 vec3 raymarch(vec3 ro, vec3 rd) {{
-    vec3 bgColor = vec3(0.21, 0.27, 0.31);
     vec3 finalColor = vec3(0.0);
 
-    vec3 ambientRadiance = vec3(0.03);
+    // The sky above lights the scene softly from every direction, the time of day defines how much
+    vec3 ambientRadiance = ambientLight();
 
     Ray stack[RAY_STACK_SIZE_CAP];
     int stackLimit = min(ray_stack_size, RAY_STACK_SIZE_CAP);
@@ -377,7 +471,7 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
         // If this ray missed everything, add the sky color multiplied
         // by the light it carries, and move on to the next ray.
         if (!marchRay(ray, collision)) {{
-            finalColor += ray.weight * bgColor;
+            finalColor += ray.weight * skyColor(ray.direction);
             continue;
         }}
 
@@ -388,7 +482,7 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
 
         // Dielectric reflectance at normal incidence comes from the index of refraction (about 4% for glass and plastic, 2% for water).
         vec3 F0 = mix(vec3(iorToF0(mat.ior)), mat.albedo, mat.metallic);
-        vec3 direct = directLighting(mat, collision, F0);
+        vec3 direct = directLighting(mat, collision, F0, ray.weight, ray.depth);
         vec3 ambient = ambientRadiance * mat.albedo * (1.0 - mat.metallic);
         // The part of the light that goes through the surface doesn't get scattered by it
         finalColor += ray.weight * ((1.0 - T) * (direct + ambient) + mat.emission);

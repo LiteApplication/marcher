@@ -1,1 +1,5 @@
 /target
+
+# ignore my tests
+/*.mc
+/test.*

@@ -1,0 +1,70 @@
+// Whitespace and comments are skipped implicitly between tokens
+WHITESPACE = _{ " " | "\t" | NEWLINE }
+COMMENT    = _{ "//" ~ (!NEWLINE ~ ANY)* | "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
+
+ident  = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+path   =  { ident ~ ("::" ~ ident)* }
+string = @{ "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
+float  = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
+int    = @{ "-"? ~ ASCII_DIGIT+ }
+
+// `float` must come before `int`, otherwise `1.5` would match `1`
+// Operators are NOT nested rules (that would be left-recursive): `expr` is a flat list
+// `atom (op atom)*`, and precedence is applied afterwards in parser.rs (pest's PrattParser).
+expr  =  { atom ~ (bin_op ~ atom)* }
+atom  = _{ float | int | modified_function_call }
+tuple =  { "(" ~ expr ~ ("," ~ expr)+ ~ ","? ~ ")" }
+// needs a comma: (a, b)
+group = _{ "(" ~ expr ~ ")" }
+// plain parentheses: (a + b)
+
+bin_op = _{ add | sub | mul | div }
+add    =  { "+" }
+sub    =  { "-" }
+mul    =  { "*" }
+div    =  { "/" }
+
+// types
+type = @{ ("int" | "float" | "vec3" | "vec2" | "vec4" | "ray" | "shape") ~ !(ASCII_ALPHANUMERIC | "_") }
+
+// import "./materials.mc" as mat
+import = { "import" ~ string ~ ("as" ~ ident)? }
+
+// material Gold { albedo: (1.0, 0.7, 0.3), metallic: 1.0, }
+material    = { "material" ~ ident ~ "{" ~ (field ~ ("," ~ field)* ~ ","?)? ~ "}" }
+field       = { ident ~ ":" ~ expr }
+shape       = { "shape" ~ ident ~ "(" ~ (param ~ ("," ~ param)* ~ ","?)? ~ ")" ~ body }
+scene       = { "scene" ~ ident ~ body }
+object      = { "object" ~ ident ~ "(" ~ (param ~ ("," ~ param)* ~ ","?)? ~ ")" ~ body }
+transformer = { "transformer" ~ ident ~ "(" ~ (param ~ ("," ~ param)* ~ ","?)? ~ ")" ~ body }
+
+// function sq(float x) float { output: x * x }
+// Returns a value, can be called inside expressions. Takes the same body as shapes.
+function = { "function" ~ ident ~ "(" ~ (param ~ ("," ~ param)* ~ ","?)? ~ ")" ~ type ~ function_body }
+
+param = { type ~ ident ~ ("=" ~ expr)? }
+body  = { function_body | glsl_function_body }
+
+// TODO: regular (non-glsl) function bodies
+function_body = { "{" ~ variable_def* ~ ("output" ~ ":" ~ expr)+ ~ "}" }
+
+// let variable_name = ...
+variable_def           =  { "let" ~ ident ~ "=" ~ expr }
+function_call          =  { path ~ "(" ~ (argument ~ ("," ~ argument)* ~ ","?)? ~ ")" }
+argument               =  { field | expr }
+// `.name(args)` calls a modifier, `.xyz` picks components (a swizzle, like in glsl)
+modified_function_call =  { primary ~ ("." ~ (function_call | swizzle))* }
+primary                = _{ function_call | path | tuple | group }
+// one to four letters, checked against xyzw / rgba / stpq when building the tree
+swizzle                = @{ ASCII_ALPHA_LOWER{1,4} ~ !(ASCII_ALPHANUMERIC | "_") }
+
+// shape Link(ray p, float r) glsl { ...raw glsl... }
+// `$` = compound-atomic: no implicit whitespace/comment skipping inside, so the text is kept verbatim.
+// `@` on glsl_raw makes its inner rules silent, so it yields a single token holding the raw text.
+glsl_function_body = ${ "glsl" ~ WHITESPACE* ~ "{" ~ glsl_raw ~ "}" }
+glsl_raw           = @{ glsl_chunk* }
+// a chunk is either a balanced `{ ... }` group or any single char that isn't a brace
+glsl_chunk = _{ "{" ~ glsl_chunk* ~ "}" | !("{" | "}") ~ ANY }
+
+item = _{ import | material | function | shape | scene | object | transformer }
+file =  { SOI ~ item* ~ EOI }

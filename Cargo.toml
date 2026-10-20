@@ -5,7 +5,11 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
 glium = "0.35"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 imgui = "0.12"
 imgui-glium-renderer = "0.13"
 imgui-winit-support = "0.13"
+pest = "2.9.3"
+pest_derive = "2.9.3"

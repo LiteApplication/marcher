@@ -1,0 +1,331 @@
+//! Makes the glsl of a shape cheaper: constants are computed here instead of by the GPU, and a
+//! sub-expression that appears several times (like the `q` of a box, which is substituted
+//! everywhere it is used) is computed once in a local variable.
+
+use anyhow::Result;
+
+use crate::language::{
+    glsl_functions,
+    parser::{Arg, BinOp, Expr},
+    values::{constant_swizzle, expr_to_glsl},
+};
+
+/// The statements of a function that returns `expr`, which has to be a float whose functions
+/// are already expanded. `variables` are the names that `expr` can use, with their number of components.
+pub fn optimized_body(expr: &Expr, variables: &[(&str, usize)]) -> Result<String> {
+    let folded = fold(expr);
+    let mut locals: Vec<(String, Expr)> = Vec::new();
+    let mut root = folded;
+    let mut sizes: Vec<(String, usize)> =
+        variables.iter().map(|(n, s)| (n.to_string(), *s)).collect();
+
+    // Hoist the biggest repeated expression until nothing is repeated anymore
+    loop {
+        let mut counted: Vec<(Expr, usize)> = Vec::new();
+        count(&root, &mut counted);
+        for (_, e) in &locals {
+            count(e, &mut counted);
+        }
+        let best = counted
+            .into_iter()
+            .filter(|(e, n)| *n > 1 && hoistable(e))
+            .max_by_key(|(e, _)| size(e));
+        let Some((target, _)) = best else { break };
+        let name = format!("_t{}", locals.len());
+        root = replace(&root, &target, &name);
+        for (_, e) in &mut locals {
+            *e = replace(e, &target, &name);
+        }
+        locals.push((name, target));
+    }
+
+    for (name, e) in &locals {
+        let components = components(e, &sizes);
+        sizes.push((name.clone(), components));
+    }
+
+    // Emit the locals in dependency order
+    let mut emitted: Vec<String> = Vec::new();
+    let mut code = String::new();
+    /// Writes into `code` the declaration of every local that `e` uses, the ones they depend on first.
+    fn emit(
+        e: &Expr,
+        locals: &[(String, Expr)],
+        sizes: &[(String, usize)],
+        emitted: &mut Vec<String>,
+        code: &mut String,
+    ) -> Result<()> {
+        let mut used = Vec::new();
+        paths(e, &mut used);
+        for name in used {
+            if emitted.contains(&name) {
+                continue;
+            }
+            if let Some((_, def)) = locals.iter().find(|(n, _)| *n == name) {
+                emit(def, locals, sizes, emitted, code)?;
+                let n = sizes
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map_or(1, |(_, s)| *s);
+                code.push_str(&format!(
+                    "{} {name} = {};\n    ",
+                    type_name(n),
+                    expr_to_glsl(def, true)?
+                ));
+                emitted.push(name);
+            }
+        }
+        Ok(())
+    }
+    emit(&root, &locals, &sizes, &mut emitted, &mut code)?;
+    code.push_str(&format!("return {};", expr_to_glsl(&root, true)?));
+    Ok(code)
+}
+
+/// The glsl type with that many components: `float`, `vec2`, `vec3`...
+fn type_name(components: usize) -> String {
+    match components {
+        1 => "float".to_string(),
+        n => format!("vec{n}"),
+    }
+}
+
+/// Whether computing this once and reusing it is worth a local variable
+fn hoistable(e: &Expr) -> bool {
+    match e {
+        Expr::Binary { .. } | Expr::Call { .. } => true,
+        Expr::Swizzle { base, .. } => hoistable(base),
+        _ => false,
+    }
+}
+
+/// The number of nodes of the expression, used to hoist the biggest repeated expression first.
+fn size(e: &Expr) -> usize {
+    1 + match e {
+        Expr::Tuple(items) => items.iter().map(size).sum(),
+        Expr::Call { args, .. } => args.iter().map(|a| size(&a.value)).sum(),
+        Expr::Swizzle { base, .. } => size(base),
+        Expr::Binary { lhs, rhs, .. } => size(lhs) + size(rhs),
+        _ => 0,
+    }
+}
+
+/// The sub-expressions directly inside this one (empty for numbers and names).
+fn children(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Tuple(items) => items.iter().collect(),
+        Expr::Call { args, .. } => args.iter().map(|a| &a.value).collect(),
+        Expr::Swizzle { base, .. } => vec![base],
+        Expr::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+        _ => Vec::new(),
+    }
+}
+
+/// Counts in `counted` how many times each hoistable sub-expression appears in `e`, itself included.
+fn count(e: &Expr, counted: &mut Vec<(Expr, usize)>) {
+    if hoistable(e) {
+        match counted.iter_mut().find(|(c, _)| c == e) {
+            Some((_, n)) => *n += 1,
+            None => counted.push((e.clone(), 1)),
+        }
+    }
+    for child in children(e) {
+        count(child, counted);
+    }
+}
+
+/// A copy of `e` where every sub-expression equal to `target` is replaced by the variable `name`.
+fn replace(e: &Expr, target: &Expr, name: &str) -> Expr {
+    if e == target {
+        return Expr::Path(vec![name.to_string()]);
+    }
+    let r = |e: &Expr| replace(e, target, name);
+    match e {
+        Expr::Tuple(items) => Expr::Tuple(items.iter().map(r).collect()),
+        Expr::Call { path, args } => Expr::Call {
+            path: path.clone(),
+            args: args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name.clone(),
+                    value: r(&a.value),
+                })
+                .collect(),
+        },
+        Expr::Swizzle { base, components } => Expr::Swizzle {
+            base: Box::new(r(base)),
+            components: components.clone(),
+        },
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(r(lhs)),
+            rhs: Box::new(r(rhs)),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Pushes into `out` the names of the variables used by `e` (once per use, in order of appearance).
+fn paths(e: &Expr, out: &mut Vec<String>) {
+    if let Expr::Path(p) = e {
+        if let [name] = p.as_slice() {
+            out.push(name.clone());
+        }
+    }
+    for child in children(e) {
+        paths(child, out);
+    }
+}
+
+/// Number of components of the value of an expression (1 for a float)
+fn components(e: &Expr, sizes: &[(String, usize)]) -> usize {
+    match e {
+        Expr::Int(_) | Expr::Float(_) => 1,
+        Expr::Tuple(items) => items.len(),
+        Expr::Path(p) => match p.as_slice() {
+            [name] => sizes.iter().find(|(n, _)| n == name).map_or(1, |(_, s)| *s),
+            _ => 1,
+        },
+        Expr::Swizzle { components, .. } => components.len(),
+        Expr::Binary { lhs, rhs, .. } => components(lhs, sizes).max(components(rhs, sizes)),
+        Expr::Call { path, args } => {
+            let widest = args
+                .iter()
+                .map(|a| components(&a.value, sizes))
+                .max()
+                .unwrap_or(1);
+            match path.as_slice() {
+                [name] => match glsl_functions::lookup(name).and_then(|f| f.returns) {
+                    Some("float") => 1,
+                    Some("vec3") => 3,
+                    _ => widest,
+                },
+                _ => widest,
+            }
+        }
+        Expr::ModifierCall { .. } => 1,
+    }
+}
+
+//  constant folding
+
+/// The components of `e` if it is a number or a tuple of numbers, `None` if it depends on anything else.
+fn constant(e: &Expr) -> Option<Vec<f32>> {
+    match e {
+        Expr::Int(v) => Some(vec![*v as f32]),
+        Expr::Float(v) => Some(vec![*v]),
+        Expr::Tuple(items) => items
+            .iter()
+            .map(|i| match i {
+                Expr::Int(v) => Some(*v as f32),
+                Expr::Float(v) => Some(*v),
+                _ => None,
+            })
+            .collect(),
+
+        // TODO : get rid of the * 1.0, + 0.0
+        _ => None,
+    }
+}
+
+/// The reverse of [`constant`]: one value is a float, several are a tuple. `None` for `NaN` or infinity,
+/// which can't be written as a literal.
+fn from_constant(values: Vec<f32>) -> Option<Expr> {
+    if values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some(match values.as_slice() {
+        [v] => Expr::Float(*v),
+        _ => Expr::Tuple(values.into_iter().map(Expr::Float).collect()),
+    })
+}
+
+/// Applies `f` to every component, a single value being repeated to match the other operand
+fn zip(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> Option<Vec<f32>> {
+    let len = match (a.len(), b.len()) {
+        (x, y) if x == y => x,
+        (1, y) => y,
+        (x, 1) => x,
+        _ => return None,
+    };
+    Some(
+        (0..len)
+            .map(|i| f(a[i.min(a.len() - 1)], b[i.min(b.len() - 1)]))
+            .collect(),
+    )
+}
+
+/// Constant folding: computes the operations and swizzles whose operands are constants, and the calls to
+/// `sin`, `cos`, `abs`, `sqrt`, `floor`, `min` and `max` with constant arguments. The rest is kept as it is.
+pub fn fold(e: &Expr) -> Expr {
+    let folded = match e {
+        Expr::Tuple(items) => Expr::Tuple(items.iter().map(fold).collect()),
+        Expr::Call { path, args } => Expr::Call {
+            path: path.clone(),
+            args: args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name.clone(),
+                    value: fold(&a.value),
+                })
+                .collect(),
+        },
+        Expr::Swizzle { base, components } => {
+            let base = fold(base);
+            let swizzle = Expr::Swizzle {
+                base: Box::new(base),
+                components: components.clone(),
+            };
+            return match constant_swizzle(&swizzle) {
+                Some(picked) => fold(&picked),
+                None => swizzle,
+            };
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            let (lhs, rhs) = (fold(lhs), fold(rhs));
+            if let (Some(a), Some(b)) = (constant(&lhs), constant(&rhs)) {
+                let result = zip(&a, &b, |x, y| match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    BinOp::Mul => x * y,
+                    BinOp::Div => x / y,
+                });
+                if let Some(folded) = result.and_then(from_constant) {
+                    return folded;
+                }
+            }
+            Expr::Binary {
+                op: *op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            }
+        }
+        other => other.clone(),
+    };
+    // a call of only constants
+    // TODO: Handle cos(vec3) and cie.
+    if let Expr::Call { path, args } = &folded {
+        if let [name] = path.as_slice() {
+            let values: Option<Vec<Vec<f32>>> = args.iter().map(|a| constant(&a.value)).collect();
+            if let Some(values) = values {
+                let unary = |f: fn(f32) -> f32| {
+                    (values.len() == 1).then(|| values[0].iter().map(|v| f(*v)).collect::<Vec<_>>())
+                };
+                let result = match name.as_str() {
+                    "sin" => unary(f32::sin),
+                    "cos" => unary(f32::cos),
+                    "abs" => unary(f32::abs),
+                    "sqrt" => unary(f32::sqrt),
+                    "floor" => unary(f32::floor),
+                    "min" if values.len() == 2 => zip(&values[0], &values[1], f32::min),
+                    "max" if values.len() == 2 => zip(&values[0], &values[1], f32::max),
+                    _ => None,
+                };
+                if let Some(folded) = result.and_then(from_constant) {
+                    return folded;
+                }
+            }
+        }
+    }
+    folded
+}

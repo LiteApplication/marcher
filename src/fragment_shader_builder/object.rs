@@ -1,9 +1,10 @@
 use crate::fragment_shader_builder::materials::Material;
-use anyhow::{Result, anyhow};
+use std::fmt::Debug;
 use std::{rc::Rc, sync::Mutex};
 
 static _FUNCTION_NAME_ID: Mutex<u32> = Mutex::new(0);
-fn get_new_id() -> u32 {
+/// Generate a new globally unique id (for each run)
+pub(crate) fn get_new_id() -> u32 {
     let mut function_id = _FUNCTION_NAME_ID
         .lock()
         .expect("function name id is poisoned");
@@ -11,26 +12,132 @@ fn get_new_id() -> u32 {
     *function_id
 }
 
+/// Where the surface of a shape can be, used to skip the shapes that are far from the ray.
+/// A bound that is not known is always safe: the shape is just never skipped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bound {
+    Unbounded,
+    /// The surface is inside this sphere
+    Sphere {
+        center: [f32; 3],
+        radius: f32,
+    },
+    /// An infinite plane facing up, it is not skipped but it doesn't count as a scene object
+    /// that can throw a shadow on the others
+    Floor,
+}
+
+impl Bound {
+    /// Where the bound ends up after a transformation, `None` is a transformation that is not known
+    pub fn moved(self, placement: Option<Placement>) -> Self {
+        match (self, placement) {
+            (Self::Sphere { center, radius }, Some(p)) if !matches!(p, Placement::Shear { .. }) => {
+                let (center, radius) = p.apply(center, radius);
+                Self::Sphere { center, radius }
+            }
+            (Self::Floor, Some(Placement::Translate(_))) => Self::Floor,
+            _ => Self::Unbounded,
+        }
+    }
+
+    /// The smallest sphere (or close to it) that contains both, an unbounded one if one is not a sphere
+    pub fn merge(self, other: Self) -> Self {
+        let (
+            Self::Sphere {
+                center: a,
+                radius: ra,
+            },
+            Self::Sphere {
+                center: b,
+                radius: rb,
+            },
+        ) = (self, other)
+        else {
+            return Self::Unbounded;
+        };
+        let delta = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        if distance + rb <= ra {
+            return self;
+        }
+        if distance + ra <= rb {
+            return other;
+        }
+        let radius = (distance + ra + rb) / 2.0;
+        // the center is on the line between the two, at `radius - ra` from the first
+        let t = (radius - ra) / distance;
+        Self::Sphere {
+            center: [
+                a[0] + delta[0] * t,
+                a[1] + delta[1] * t,
+                a[2] + delta[2] * t,
+            ],
+            radius,
+        }
+    }
+
+    /// The same bound with a bigger radius
+    pub fn grown(self, amount: f32) -> Self {
+        match self {
+            Self::Sphere { center, radius } => Self::Sphere {
+                center,
+                radius: radius + amount,
+            },
+            other => other,
+        }
+    }
+
+    /// Of two bounds that both contain what they are applied to, the one to keep when an
+    /// intersection is made: the smallest sphere
+    pub fn tightest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Sphere { radius: a, .. }, Self::Sphere { radius: b, .. }) => {
+                if a <= b {
+                    self
+                } else {
+                    other
+                }
+            }
+            (Self::Sphere { .. }, _) => self,
+            (_, Self::Sphere { .. }) => other,
+            _ => Self::Unbounded,
+        }
+    }
+}
+
 /// This is implemented by objects we want represented inside the signed distance field
-pub trait SceneObject {
+pub trait SceneObject: Debug {
+    /// Where the surface is, if known, see [`Bound`]
+    fn get_bound(&self) -> Bound {
+        Bound::Unbounded
+    }
+    /// Objects that come from the same `object` of the language share a group,
+    /// the scene skips a whole group when it is far from the ray
+    fn get_group(&self) -> Option<u32> {
+        None
+    }
     /// Should return the formula for the SDF at a point called "ray".
     /// I recommend putting the formula in parenthesis to avoid problems with the operation order when combining shapes.
     /// You should always define either [get_sdf] or [get_sdf_function], or the shader will not compile due to recursive function use
     fn get_sdf(&self) -> String {
         format!("{}(ray)", self.get_function_name())
     }
+    /// The material of the surface, which gives its color, reflections and refraction.
     fn get_material(&self) -> &Rc<dyn Material>;
+    /// How the material is called in the language, with its namespace (`mat::Gold`)
+    fn get_material_name(&self) -> Option<String> {
+        None
+    }
     /// Same as [get_sdf], here we define a default value to compute the normal automatically for shapes that don't define it
     /// It is still more efficient to define it exactly.
     fn get_normal(&self) -> String {
         let func_name = self.get_function_name();
+        // Tetrahedron technique: 4 evaluations instead of 6
         format!(
-            "(normalize(vec3(
-                    {func}(ray + NORMAL_CALCULATION_VECTOR.xyy) - {func}(ray - NORMAL_CALCULATION_VECTOR.xyy),
-                    {func}(ray + NORMAL_CALCULATION_VECTOR.yxy) - {func}(ray - NORMAL_CALCULATION_VECTOR.yxy),
-                    {func}(ray + NORMAL_CALCULATION_VECTOR.yyx) - {func}(ray - NORMAL_CALCULATION_VECTOR.yyx)
-                ))
-            )",
+            "normalize(vec3(1.0, -1.0, -1.0) * {func}(ray + vec3(1.0, -1.0, -1.0) * NORMAL_CALCULATION_VECTOR.x)
+                    + vec3(-1.0, -1.0, 1.0) * {func}(ray + vec3(-1.0, -1.0, 1.0) * NORMAL_CALCULATION_VECTOR.x)
+                    + vec3(-1.0, 1.0, -1.0) * {func}(ray + vec3(-1.0, 1.0, -1.0) * NORMAL_CALCULATION_VECTOR.x)
+                    + vec3(1.0) * {func}(ray + vec3(1.0) * NORMAL_CALCULATION_VECTOR.x))",
             func = func_name
         )
     }
@@ -47,7 +154,15 @@ pub trait SceneObject {
             self.get_sdf()
         )
     }
+    /// Name of the glsl function that computes the SDF of this object, it has to be unique in the shader
+    /// (see [`get_new_id`]).
     fn get_function_name(&self) -> String;
+
+    /// Functions (name, code) that [get_sdf_function] relies on. A function with the same name
+    /// is only defined once in the shader, even if several objects ask for it.
+    fn get_helper_functions(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 
     /// Spherical objects return their (center, radius). If their material is emissive,
     /// the shaders that support it treat them as a light.
@@ -56,35 +171,379 @@ pub trait SceneObject {
     }
 }
 
-pub struct ArbitraryObject {
-    raw_function_body: String,
-    material: Rc<dyn Material>,
-    id: u32,
+/// A change made to the ray before an object computes its distance, which moves or deforms the object.
+/// The expression is written in glsl, and uses `ray` for the ray as it was before the transformation.
+#[derive(Debug, Clone)]
+pub struct RayTransformation {
+    expression: String,
+    /// (name, code) of the functions that the expression calls
+    functions: Vec<(String, String)>,
+    /// How the transformation moves a point, known for some standard transformers only
+    placement: Option<Placement>,
+    /// The name of the transformer, for the messages
+    name: String,
 }
 
-impl ArbitraryObject {
-    fn new(raw_function_body: String, material: Rc<dyn Material>) -> Self {
-        Self {
-            raw_function_body,
-            material,
-            id: get_new_id(),
+/// What a transformation does to a point (and to a size), inverted from the change it makes to the
+/// ray. Lights use it to find where they end up, see [`Light`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placement {
+    Translate([f32; 3]),
+    /// Uniform scale
+    Scale(f32),
+    /// Euler angles in radians, around x then y then z
+    Rotate([f32; 3]),
+    /// `x` is how much of y and z is added to x, and so on
+    Shear {
+        x: [f32; 2],
+        y: [f32; 2],
+        z: [f32; 2],
+    },
+}
+
+impl Placement {
+    /// The new (position, radius) of something that is at `position` and has this `radius`
+    pub fn apply(&self, position: [f32; 3], radius: f32) -> ([f32; 3], f32) {
+        let [x, y, z] = position;
+        match *self {
+            Self::Translate([a, b, c]) => ([x + a, y + b, z + c], radius),
+            Self::Scale(f) => ([x * f, y * f, z * f], radius * f.abs()),
+            Self::Rotate([ax, ay, az]) => {
+                let (s, c) = ax.sin_cos();
+                let (y, z) = (c * y - s * z, s * y + c * z);
+                let (s, c) = ay.sin_cos();
+                let (x, z) = (c * x + s * z, -s * x + c * z);
+                let (s, c) = az.sin_cos();
+                let (x, y) = (c * x - s * y, s * x + c * y);
+                ([x, y, z], radius)
+            }
+            Self::Shear {
+                x: sx,
+                y: sy,
+                z: sz,
+            } => (
+                [
+                    x + sx[0] * y + sx[1] * z,
+                    sy[0] * x + y + sy[1] * z,
+                    sz[0] * x + sz[1] * y + z,
+                ],
+                radius,
+            ),
         }
     }
 }
 
+impl RayTransformation {
+    /// A transformation that calls no other function and has no known [`Placement`].
+    pub fn new(expression: String) -> Self {
+        Self::with_functions(expression, Vec::new())
+    }
+
+    /// Same as [`new`](Self::new), for an expression that calls the glsl `functions` (name, code).
+    pub fn with_functions(expression: String, functions: Vec<(String, String)>) -> Self {
+        Self {
+            expression,
+            functions,
+            placement: None,
+            name: String::new(),
+        }
+    }
+
+    /// Sets the `name` of the transformer (used in warnings) and, when it is known, its [`Placement`],
+    /// which is what lets a [`Light`] follow the transformation.
+    pub fn with_placement(mut self, name: &str, placement: Option<Placement>) -> Self {
+        self.name = name.to_string();
+        self.placement = placement;
+        self
+    }
+
+    /// The glsl functions (name, code) that the expression calls, to be defined in the shader.
+    pub fn functions(&self) -> &[(String, String)] {
+        &self.functions
+    }
+
+    /// The glsl expression of the transformation, only needed by the tests.
+    #[cfg(test)]
+    pub fn expression(&self) -> &str {
+        &self.expression
+    }
+}
+
+/// A signed distance function that has no material yet. It is made of glsl functions,
+/// the last one (`entry`) being the one to call: `float entry(vec3 ray)`.
+#[derive(Debug, Clone)]
+pub struct Shape {
+    /// (name, code), in the order they have to be defined in
+    functions: Vec<(String, String)>,
+    entry: String,
+    bound: Bound,
+}
+
+/// Adds to `into` the functions of `from` whose name is not already in it, keeping their order.
+/// Two functions with the same name are assumed to have the same code, so the first one wins.
+fn merge_functions(into: &mut Vec<(String, String)>, from: &[(String, String)]) {
+    for function in from {
+        if !into.iter().any(|(name, _)| *name == function.0) {
+            into.push(function.clone());
+        }
+    }
+}
+
+impl Shape {
+    /// Defines a new shape with the `body` of its function (statements, ending with a return).
+    /// `functions` are the functions that this body needs.
+    pub fn from_function(prefix: &str, functions: Vec<(String, String)>, body: &str) -> Self {
+        let name = format!("sdf_{prefix}_{}", get_new_id());
+        let code = format!("float {name}(vec3 ray) {{\n    {body}\n}}");
+        let mut functions = functions;
+        functions.push((name.clone(), code));
+        Self {
+            functions,
+            entry: name,
+            bound: Bound::Unbounded,
+        }
+    }
+
+    /// Sets the [`Bound`] of the shape, which is [`Bound::Unbounded`] until then.
+    pub fn with_bound(mut self, bound: Bound) -> Self {
+        self.bound = bound;
+        self
+    }
+
+    /// The [`Bound`] of the shape.
+    pub fn bound(&self) -> Bound {
+        self.bound
+    }
+
+    /// Makes a shape out of several others. `body` receives the names of their functions
+    /// (the same order as `shapes`) and returns the body of the new function.
+    pub fn combine(
+        prefix: &str,
+        shapes: &[Shape],
+        extra_functions: Vec<(String, String)>,
+        body: impl FnOnce(&[&str]) -> String,
+    ) -> Self {
+        let mut functions = extra_functions;
+        for shape in shapes {
+            merge_functions(&mut functions, &shape.functions);
+        }
+        let entries: Vec<&str> = shapes.iter().map(|s| s.entry.as_str()).collect();
+        Self::from_function(prefix, functions, &body(&entries))
+    }
+
+    /// The same shape, with its ray changed before computing the distance
+    pub fn transformed(&self, transformation: &RayTransformation) -> Self {
+        let mut functions = self.functions.clone();
+        merge_functions(&mut functions, transformation.functions());
+        Self::from_function(
+            "transformed",
+            functions,
+            &format!(
+                "ray = {};\n    return {}(ray);",
+                transformation.expression, self.entry
+            ),
+        )
+        .with_bound(self.bound.moved(transformation.placement))
+    }
+}
+
+/// A light that has no material yet, or a light with the material that gives it its color
+#[derive(Debug, Clone)]
+pub struct Light {
+    /// Where the light is before it is transformed
+    position: [f32; 3],
+    /// 0 for a point light
+    radius: f32,
+    transformations: Vec<RayTransformation>,
+    material: Option<Rc<dyn Material>>,
+    material_name: Option<String>,
+}
+
+impl Light {
+    /// A light that is a single point, which is a sphere light with a radius of 0.
+    pub fn point(position: [f32; 3]) -> Self {
+        Self::sphere(position, 0.0)
+    }
+
+    /// A spherical light, with no transformation and no material yet.
+    pub fn sphere(center: [f32; 3], radius: f32) -> Self {
+        Self {
+            position: center,
+            radius,
+            transformations: Vec::new(),
+            material: None,
+            material_name: None,
+        }
+    }
+
+    /// Transformations that are not known by [`Placement`] cannot move a light, they are ignored.
+    pub fn add_ray_transformation(&mut self, transformation: RayTransformation) {
+        if transformation.placement.is_none() && cfg!(debug_assertions) {
+            eprintln!(
+                "warning: the transformer `{}` is not supported by lights yet, it is ignored",
+                transformation.name
+            );
+        }
+        self.transformations.push(transformation);
+    }
+
+    /// Gives the light the `material` that decides its color, and the `name` it has in the language.
+    pub fn with_material(mut self, material: Rc<dyn Material>, name: String) -> Self {
+        self.material = Some(material);
+        self.material_name = Some(name);
+        self
+    }
+
+    /// The material of the light, `None` until [`with_material`](Self::with_material) is called.
+    pub fn get_material(&self) -> Option<&Rc<dyn Material>> {
+        self.material.as_ref()
+    }
+
+    /// The (position, radius) once the transformations are applied. The ray of an object goes
+    /// through the last transformation first, so the light goes through the first one first.
+    pub fn placed(&self) -> ([f32; 3], f32) {
+        self.transformations
+            .iter()
+            .filter_map(|t| t.placement)
+            .fold(
+                (self.position, self.radius),
+                |(position, radius), placement| placement.apply(position, radius),
+            )
+    }
+}
+
+/// What an `object` can give to a scene
+#[derive(Debug, Clone)]
+pub enum SceneItem {
+    Object(ArbitraryObject),
+    Light(Light),
+}
+
+impl SceneItem {
+    /// Puts an object in `group`. A light is never skipped by distance, so it has no group and this does nothing.
+    pub fn set_group(&mut self, group: u32) {
+        if let Self::Object(object) = self {
+            object.set_group(group);
+        }
+    }
+
+    /// Forwards the transformation to the object or to the light, whichever this item is.
+    pub fn add_ray_transformation(&mut self, transformation: RayTransformation) {
+        match self {
+            Self::Object(object) => object.add_ray_transformation(transformation),
+            Self::Light(light) => light.add_ray_transformation(transformation),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArbitraryObject {
+    raw_function_body: String,
+    helper_functions: Vec<(String, String)>,
+    material: Rc<dyn Material>,
+    material_name: Option<String>,
+    /// In the order they were added
+    ray_transformations: Vec<RayTransformation>,
+    id: u32,
+    bound: Bound,
+    group: Option<u32>,
+}
+
+impl ArbitraryObject {
+    /// An object whose SDF is `raw_function_body` (statements ending with a return, using `ray`).
+    /// It takes a new id, so its function name is unique, and starts unbounded and without a group.
+    pub fn new(raw_function_body: String, material: Rc<dyn Material>) -> Self {
+        Self {
+            raw_function_body,
+            helper_functions: Vec::new(),
+            material,
+            material_name: None,
+            ray_transformations: Vec::new(),
+            id: get_new_id(),
+            bound: Bound::Unbounded,
+            group: None,
+        }
+    }
+
+    /// Gives a [`Shape`] its material: the body calls the entry of the shape, and the functions
+    /// and the bound of the shape are taken over by the object.
+    pub fn from_shape(shape: Shape, material: Rc<dyn Material>) -> Self {
+        let mut object = Self::new(format!("return {}(ray);", shape.entry), material);
+        object.helper_functions = shape.functions;
+        object.bound = shape.bound;
+        object
+    }
+
+    /// Puts the object in `group`, see [`SceneObject::get_group`].
+    pub fn set_group(&mut self, group: u32) {
+        self.group = Some(group);
+    }
+
+    /// Transforms the object: `object.translate(a).rotate(b)` is a translated object that is then rotated,
+    /// so the ray goes through the last transformation added first.
+    pub fn add_ray_transformation(&mut self, transformation: RayTransformation) {
+        merge_functions(&mut self.helper_functions, transformation.functions());
+        self.bound = self.bound.moved(transformation.placement);
+        self.ray_transformations.push(transformation);
+    }
+
+    /// Sets the name that the material has in the language, see [`SceneObject::get_material_name`].
+    pub fn with_material_name(mut self, name: String) -> Self {
+        self.material_name = Some(name);
+        self
+    }
+
+    /// Builder version of [`add_ray_transformation`](Self::add_ray_transformation), only needed by the tests.
+    #[cfg(test)]
+    pub fn with_ray_transformation(mut self, transformation: RayTransformation) -> Self {
+        self.add_ray_transformation(transformation);
+        self
+    }
+}
+
 impl SceneObject for ArbitraryObject {
+    /// The material given when the object was built.
     fn get_material(&self) -> &Rc<dyn Material> {
         &self.material
     }
 
+    /// `sdf_{id}`, unique because the id comes from [`get_new_id`].
     fn get_function_name(&self) -> String {
-        format!("sdf_arbitrary_{}", self.id)
+        format!("sdf_{}", self.id)
     }
 
+    /// The bound of the shape, moved by each transformation added since.
+    fn get_bound(&self) -> Bound {
+        self.bound
+    }
+
+    /// The group set with [`set_group`](ArbitraryObject::set_group), if any.
+    fn get_group(&self) -> Option<u32> {
+        self.group
+    }
+
+    /// The functions of the shape and of the transformations, without duplicates.
+    fn get_helper_functions(&self) -> Vec<(String, String)> {
+        self.helper_functions.clone()
+    }
+
+    /// The name of the material in the language, if it was set.
+    fn get_material_name(&self) -> Option<String> {
+        self.material_name.clone()
+    }
+
+    /// Writes `float sdf_{id}(vec3 ray)`: first one `ray = <expression>;` per transformation, the last
+    /// one added coming first (so the object is transformed in the order they were added), then the body.
     fn get_sdf_function(&self) -> String {
+        let transformations: String = self
+            .ray_transformations
+            .iter()
+            .rev()
+            .map(|t| format!("    ray = {};\n", t.expression))
+            .collect();
         format!(
-            "float {function_name}(vec3) {{
-    {body}
+            "float {function_name}(vec3 ray) {{
+{transformations}    {body}
 }}",
             function_name = self.get_function_name(),
             body = self.raw_function_body
@@ -92,167 +551,64 @@ impl SceneObject for ArbitraryObject {
     }
 }
 
-pub struct Sphere {
-    center: [f32; 3],
-    r: f32,
-    id: u32,
-    material: Rc<dyn Material>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fragment_shader_builder::materials::ArbitraryMaterial;
 
-impl Sphere {
-    pub fn build(center: [f32; 3], r: f32, material: Rc<dyn Material>) -> Result<Self> {
-        if r < 0.0 {
-            return Err(anyhow!("The radius of the sphere should be positive"));
-        }
-        Ok(Self {
-            center,
-            r,
-            id: get_new_id(),
-            material,
-        })
-    }
-
-    fn vec3_center(&self) -> String {
-        format!(
-            "vec3({x},{y},{z})",
-            x = self.center[0],
-            y = self.center[1],
-            z = self.center[2],
-        )
-    }
-}
-
-impl SceneObject for Sphere {
-    fn get_material(&self) -> &Rc<dyn Material> {
-        &self.material
-    }
-    fn get_function_name(&self) -> String {
-        format!("sdf_sphere_{}", self.id)
-    }
-    fn get_sdf(&self) -> String {
-        format!(
-            "(length({ray} - {center}) - {r})",
-            ray = "ray",
-            center = self.vec3_center(),
-            r = self.r,
-        )
-    }
-    fn get_normal(&self) -> String {
-        format!(
-            "normalize({ray} - {center})",
-            ray = "ray",
-            center = self.vec3_center()
-        )
-    }
-    fn get_sphere(&self) -> Option<([f32; 3], f32)> {
-        Some((self.center, self.r))
-    }
-}
-
-pub struct InfiniteYPlane {
-    y: f32,
-    id: u32,
-    material: Rc<dyn Material>,
-}
-
-impl InfiniteYPlane {
-    pub fn new(y: f32, material: Rc<dyn Material>) -> Self {
-        Self {
-            y,
-            material,
-            id: get_new_id(),
-        }
-    }
-}
-
-impl SceneObject for InfiniteYPlane {
-    fn get_function_name(&self) -> String {
-        format!("sdf_infinite_y_plane_{}", self.id)
-    }
-
-    fn get_material(&self) -> &Rc<dyn Material> {
-        &self.material
-    }
-    fn get_sdf(&self) -> String {
-        format!("(ray.y - {})", self.y)
-    }
-
-    fn get_normal(&self) -> String {
-        "vec3(0.0,1.0,0.0)".to_string()
-    }
-}
-
-pub struct BoxObject {
-    center: [f32; 3],
-    extents: [f32; 3], // Half-widths along X, Y, and Z axes (bounds from center)
-    id: u32,
-    material: Rc<dyn Material>,
-}
-
-impl BoxObject {
-    pub fn build(center: [f32; 3], extents: [f32; 3], material: Rc<dyn Material>) -> Result<Self> {
-        if extents[0] < 0.0 || extents[1] < 0.0 || extents[2] < 0.0 {
-            return Err(anyhow!("The box extents must be positive dimensions"));
-        }
-        Ok(Self {
-            center,
-            extents,
-            id: get_new_id(),
-            material,
-        })
-    }
-
-    fn vec3_center(&self) -> String {
-        format!(
-            "vec3({x},{y},{z})",
-            x = self.center[0],
-            y = self.center[1],
-            z = self.center[2],
-        )
-    }
-
-    fn vec3_extents(&self) -> String {
-        format!(
-            "vec3({x},{y},{z})",
-            x = self.extents[0],
-            y = self.extents[1],
-            z = self.extents[2],
-        )
-    }
-}
-
-impl SceneObject for BoxObject {
-    fn get_material(&self) -> &Rc<dyn Material> {
-        &self.material
-    }
-
-    fn get_function_name(&self) -> String {
-        format!("sdf_box_{}", self.id)
-    }
-
-    // Uses Inigo Quilez's standard 3D Box SDF algorithm
-    fn get_sdf_function(&self) -> String {
-        let center = self.vec3_center();
-        let extents = self.vec3_extents();
-        format!(
-            "
-float {func_name}(vec3 ray){{
-    vec3 q = abs(ray - {center}) - {extents};
-    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
-}}",
-            func_name = self.get_function_name(),
-            center = center,
-            extents = extents
-        )
-    }
-
-    fn get_normal(&self) -> String {
-        let q = format!(
-            "(({var} - {c}) / {e})",
-            var = "ray",
-            c = self.vec3_center(),
-            e = self.vec3_extents()
+    /// Checks `Light::placed` for each kind of `Placement`, and that they are applied in the order they were added.
+    #[test]
+    fn lights_are_placed_by_their_transformations_in_order() {
+        let light = |t: Vec<Placement>| {
+            let mut light = Light::sphere([1.0, 0.0, 0.0], 0.5);
+            for p in t {
+                light.add_ray_transformation(
+                    RayTransformation::new("ray".into()).with_placement("t", Some(p)),
+                );
+            }
+            light.placed()
+        };
+        assert_eq!(
+            light(vec![Placement::Translate([0.0, 2.0, 0.0])]),
+            ([1.0, 2.0, 0.0], 0.5)
         );
-        format!("(sign({q}) * step(abs({q}).yzx, abs({q})) * step(abs({q}).zxy, abs({q})))")
+        let (position, radius) = light(vec![
+            Placement::Scale(2.0),
+            Placement::Translate([0.0, 1.0, 0.0]),
+        ]);
+        assert_eq!((position, radius), ([2.0, 1.0, 0.0], 1.0));
+        let (position, _) = light(vec![Placement::Rotate([
+            0.0,
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ])]);
+        assert!(
+            position[0].abs() < 1e-6 && (position[1] - 1.0).abs() < 1e-6,
+            "{position:?}"
+        );
+        let (position, _) = light(vec![Placement::Shear {
+            x: [0.0; 2],
+            y: [3.0, 0.0],
+            z: [0.0; 2],
+        }]);
+        assert_eq!(position, [1.0, 3.0, 0.0]);
+    }
+
+    /// Checks that the generated function changes the ray with the last transformation first, before the body.
+    #[test]
+    fn ray_transformations_apply_last_one_first() {
+        let material = Rc::new(
+            ArbitraryMaterial::from_parsed_material(vec![], |_| unreachable!(), |_| unreachable!())
+                .unwrap(),
+        );
+        let object = ArbitraryObject::new("return length(ray) - 1.0;".into(), material)
+            .with_ray_transformation(RayTransformation::new("(ray - vec3(1, 0, 0))".into()))
+            .with_ray_transformation(RayTransformation::new("(ray * 2.0)".into()));
+        let function = object.get_sdf_function();
+        let first = function.find("ray * 2.0").unwrap();
+        let second = function.find("ray - vec3(1, 0, 0)").unwrap();
+        let body = function.find("return length").unwrap();
+        assert!(first < second && second < body, "{function}");
+        assert!(function.contains("(vec3 ray)"));
     }
 }

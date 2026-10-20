@@ -133,6 +133,17 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
                 value: 8.0,
                 range: (1.0, 64.0),
             },
+            // Hours: the sun rises at 6, peaks at 12 and sets at 18
+            Setting::Float {
+                name: "time_of_day",
+                value: 10.0,
+                range: (0.0, 24.0),
+            },
+            Setting::Float {
+                name: "sun_intensity",
+                value: 3.0,
+                range: (0.0, 20.0),
+            },
         ],
         "path_tracing" => vec![
             max_steps(100),

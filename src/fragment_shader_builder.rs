@@ -1,3 +1,5 @@
+use std::{fs, io::Write, path};
+
 use crate::fragment_shader_builder::{materials::MaterialList, scene::Scene};
 
 pub mod materials;
@@ -13,17 +15,14 @@ pub trait FragmentBuilder {
         vec![("default", self.export())]
     }
 
-    fn debug_print(&self) -> () {
+    /// Output the fragment shader to a file
+    fn debug_print(&self, destination: path::PathBuf) -> () {
         let result = self.export();
-        // not going to run this on a 16 bit machine because it probably does not have OpenGL support
-        let width: usize = result.lines().count().to_string().len();
+        let destination =
+            fs::File::create(destination).expect("Could not open the file for debug ouput");
         let _ = result
             .lines()
-            .enumerate()
-            .map(|(number, line)| {
-                let n = number + 1;
-                println!("{n:0width$} |{line}")
-            })
+            .map(|line| writeln!(&destination, "{line}"))
             .collect::<Vec<_>>();
     }
 }
@@ -38,11 +37,26 @@ impl TestFragmentBuilder {
         Self { materials, scene }
     }
 
+    /// Build the GLSL function sections with:
+    /// - All the objects types from [Scene::all_object]s
+    /// - All the objects
+    /// - All the grouped objects
     fn scene_objects_function_def(&self) -> String {
-        self.scene
-            .all_object()
+        let objects = self.scene.all_object();
+        let mut helpers: Vec<(String, String)> = Vec::new();
+        for (name, code) in objects
             .iter()
-            .map(|so| so.get_sdf_function())
+            .flat_map(|object| object.get_helper_functions())
+        {
+            if !helpers.iter().any(|(n, _)| *n == name) {
+                helpers.push((name, code));
+            }
+        }
+        helpers
+            .into_iter()
+            .map(|(_, code)| code)
+            .chain(objects.iter().map(|so| so.get_sdf_function()))
+            .chain([self.scene.group_functions()])
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -91,7 +105,8 @@ impl FragmentBuilder for TestFragmentBuilder {
                 fill!(
                     self,
                     "../shaders/pbr_lights.glsl",
-                    lights_definition = self.scene.lights_definition()
+                    lights_definition = self.scene.lights_definition(),
+                    scene_bounds_definition = self.scene.scene_bounds_definition()
                 ),
             ),
             ("path_tracing", fill!(self, "../shaders/path_tracing.glsl")),
