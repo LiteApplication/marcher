@@ -92,7 +92,10 @@ impl Namespace {
     /// that has to be used to understand it). `Ok(None)` if nothing has that name, an error if the
     /// namespace does not exist or if the name is something else than a `T`.
     /// A name without a namespace that is not found falls back on the standard library.
-    pub fn resolve_in<T: NamespaceItem>(&self, path: &[String]) -> Result<Option<(&T, &Namespace)>> {
+    pub fn resolve_in<T: NamespaceItem>(
+        &self,
+        path: &[String],
+    ) -> Result<Option<(&T, &Namespace)>> {
         let (name, parents) = path.split_last().ok_or_else(|| anyhow!("Empty path"))?;
         let mut namespace = self;
         for (i, parent) in parents.iter().enumerate() {
@@ -285,7 +288,11 @@ mod tests {
         assert!(root.resolve::<Definition>(&path("Box")).is_ok());
         assert!(root.resolve::<Definition>(&path("sub::Box")).is_err());
         assert!(root.resolve::<Function>(&path("nope")).is_err());
-        assert!(root.resolve_opt::<Function>(&path("nope")).unwrap().is_none());
+        assert!(
+            root.resolve_opt::<Function>(&path("nope"))
+                .unwrap()
+                .is_none()
+        );
         assert!(root.resolve::<Definition>(&path("other::S")).is_err());
         assert!(root.resolve::<Function>(&path("sub::S")).is_err());
     }

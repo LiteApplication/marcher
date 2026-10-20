@@ -810,10 +810,7 @@ mod tests {
             .map(|h| h.1)
             .collect();
         println!("{} chars\n{code}", code.len());
-        assert!(
-            code.contains("sin((vec3(0.1, 0.2, 0.3) * -1.0)).z"),
-            "{code}"
-        );
+        assert!(code.contains("-0.29552022 * ray.y"), "{code}");
     }
 
     #[test]

@@ -302,11 +302,39 @@ pub fn fold(e: &Expr) -> Expr {
         }
         other => other.clone(),
     };
-    // a call of only constants
-    // TODO: Handle cos(vec3) and cie.
     if let Expr::Call { path, args } = &folded {
         if let [name] = path.as_slice() {
-            let values: Option<Vec<Vec<f32>>> = args.iter().map(|a| constant(&a.value)).collect();
+            // `cos((a, b, c))` is `(cos(a), cos(b), cos(c))`, which lets the swizzles and constants simplify
+            if let ([arg], "sin" | "cos" | "abs" | "sqrt" | "floor") =
+                (args.as_slice(), name.as_str())
+            {
+                if let (Expr::Tuple(items), None) = (&arg.value, &arg.name) {
+                    return fold(&Expr::Tuple(
+                        items
+                            .iter()
+                            .map(|item| Expr::Call {
+                                path: path.clone(),
+                                args: vec![Arg {
+                                    name: None,
+                                    value: item.clone(),
+                                }],
+                            })
+                            .collect(),
+                    ));
+                }
+            }
+            // a call of only constants
+            // named arguments are an error for glsl functions, which is reported when converting to glsl
+            let values: Option<Vec<Vec<f32>>> = args
+                .iter()
+                .map(|a| {
+                    if a.name.is_some() {
+                        None
+                    } else {
+                        constant(&a.value)
+                    }
+                })
+                .collect();
             if let Some(values) = values {
                 let unary = |f: fn(f32) -> f32| {
                     (values.len() == 1).then(|| values[0].iter().map(|v| f(*v)).collect::<Vec<_>>())

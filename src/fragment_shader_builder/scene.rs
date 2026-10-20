@@ -62,7 +62,9 @@ impl Scene {
     fn groups(&self) -> Vec<(Option<u32>, Vec<&dyn SceneObject>)> {
         let mut groups: Vec<(Option<u32>, Vec<&dyn SceneObject>)> = Vec::new();
         for obj in self.scene_objects.iter().map(|o| &**o) {
-            let grouped = obj.get_group().filter(|_| matches!(obj.get_bound(), Bound::Sphere { .. }));
+            let grouped = obj
+                .get_group()
+                .filter(|_| matches!(obj.get_bound(), Bound::Sphere { .. }));
             match grouped.and_then(|g| groups.iter_mut().find(|(id, _)| *id == Some(g))) {
                 Some((_, members)) => members.push(obj),
                 None => groups.push((grouped, vec![obj])),
@@ -78,10 +80,8 @@ impl Scene {
             .into_iter()
             .filter_map(|(id, members)| {
                 let id = id.filter(|_| members.len() > 1)?;
-                let Bound::Sphere { center, radius } = members
-                    .iter()
-                    .map(|m| m.get_bound())
-                    .reduce(Bound::merge)?
+                let Bound::Sphere { center, radius } =
+                    members.iter().map(|m| m.get_bound()).reduce(Bound::merge)?
                 else {
                     return None;
                 };

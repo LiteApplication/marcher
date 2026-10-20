@@ -209,6 +209,7 @@ impl<T: IsElementaryType> Evaluable<T> {
         }
         let expr = expand_functions(expr, namespace, 0)?;
         check_variables(&expr, variables)?;
+        let expr = crate::language::optimize::fold(&expr);
         // In a float, `1 / 2` must not be an integer division
         let ints_as_floats = T::glsl_type() == "float";
         Ok(match &expr {
@@ -512,7 +513,7 @@ mod tests {
         ));
         assert_eq!(glsl::<f32>("size"), "size");
         assert_eq!(glsl::<f32>("1 + 2 * size"), "(1.0 + (2.0 * size))");
-        assert_eq!(glsl::<f32>("(1 + 2) * 3"), "((1.0 + 2.0) * 3.0)");
+        assert_eq!(glsl::<f32>("(1 + 2) * 3"), "9.0");
     }
 
     #[test]
@@ -538,10 +539,7 @@ mod tests {
         let eval = |src: &str| Evaluable::<f32>::from_expr_with(&field(src), &ns, &["a"]);
         assert_eq!(eval("quad(a)").unwrap().to_glsl(), "((a * 2.0) * 2.0)");
         // inlining a function of only literals still goes through a raw expression
-        assert_eq!(
-            eval("max(double(1), 3)").unwrap().to_glsl(),
-            "max((1.0 * 2.0), 3.0)"
-        );
+        assert_eq!(eval("max(double(1), 3)").unwrap().to_glsl(), "3.0");
         // the return type is checked
         assert!(eval("vec(1)").is_err());
         assert!(Evaluable::<Vec3>::from_expr(&field("vec(1)"), &ns).is_ok());
@@ -551,10 +549,10 @@ mod tests {
     fn swizzles() {
         assert_eq!(glsl::<f32>("a.x"), "a.x");
         assert_eq!(glsl::<Vec2>("size.zx"), "size.zx");
-        assert_eq!(glsl::<Vec3>("(a, 1, 2).zyx"), "vec3(a, 1, 2).zyx");
+        assert_eq!(glsl::<Vec3>("(a, 1, 2).zyx"), "vec3(2, 1, a)");
         assert_eq!(
             glsl::<f32>("length((a, 1, 2).xy.yx) + a.r"),
-            "(length(vec3(a, 1.0, 2.0).xy.yx) + a.r)"
+            "(length(vec2(1.0, a)) + a.r)"
         );
         let e =
             |src: &str| Evaluable::<Vec3>::from_expr_with(&field(src), &Namespace::new(), &["a"]);

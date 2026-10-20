@@ -670,7 +670,7 @@ mod tests {
         let glsl = Evaluable::<f32>::from_expr(&f.inline(&args).unwrap(), &Namespace::new())
             .unwrap()
             .to_glsl();
-        assert_eq!(glsl, "((3.0 / 2.0) * ray)");
+        assert_eq!(glsl, "(1.5 * ray)");
     }
 
     #[test]

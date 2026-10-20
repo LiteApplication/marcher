@@ -375,7 +375,9 @@ fn check_swizzle(components: &str) -> Result<()> {
         .iter()
         .any(|set| components.chars().all(|c| set.contains(c)));
     if !ok {
-        bail!("`.{components}` is not a swizzle: use letters of only one of `xyzw`, `rgba` or `stpq`");
+        bail!(
+            "`.{components}` is not a swizzle: use letters of only one of `xyzw`, `rgba` or `stpq`"
+        );
     }
     Ok(())
 }
