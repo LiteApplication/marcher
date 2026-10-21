@@ -41,3 +41,10 @@ https://docs.vulkan.org/glsl/latest/chapters/builtinfunctions.html
 > differentiate.rs
 https://en.wikipedia.org/wiki/Automatic_differentiation
 https://huggingface.co/blog/andmholm/what-is-automatic-differentiation
+> cost estimation for the automatic derivation
+https://gpuopen.com/download/RDNA_Architecture_public.pdf
+https://arxiv.org/pdf/1111.5295
+https://arxiv.org/pdf/1804.06826
+https://forums.developer.nvidia.com/t/measurements-of-different-cuda-operator-throughputs/11155
+https://forums.developer.nvidia.com/t/fermi-and-kepler-gpu-special-function-units/28345
+https://forums.developer.nvidia.com/t/speed-comparison-of-division-compared-to-other-arithmetic-operations-perhaps-something-like-clock-cycles/168371

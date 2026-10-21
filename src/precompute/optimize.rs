@@ -10,9 +10,23 @@ use crate::language::{
     values::{constant_swizzle, expr_to_glsl},
 };
 
+/// An expression split into local variables and what is left of it (see [`hoist`])
+pub struct Hoisted {
+    /// `(name, value)`, a value can use the other locals
+    pub locals: Vec<(String, Expr)>,
+    pub root: Expr,
+    /// The number of components of every variable and local
+    pub sizes: Vec<(String, usize)>,
+}
+
 /// The statements of a function that returns `expr`, which has to be a float whose functions
 /// are already expanded. `variables` are the names that `expr` can use, with their number of components.
 pub fn optimized_body(expr: &Expr, variables: &[(&str, usize)]) -> Result<String> {
+    emit_body(&hoist(expr, variables))
+}
+
+/// Folds the constants of `expr`, and moves the sub-expressions that appear several times into locals.
+pub fn hoist(expr: &Expr, variables: &[(&str, usize)]) -> Hoisted {
     let folded = fold(expr);
     let mut locals: Vec<(String, Expr)> = Vec::new();
     let mut root = folded;
@@ -59,7 +73,20 @@ pub fn optimized_body(expr: &Expr, variables: &[(&str, usize)]) -> Result<String
         assert!(unknown.len() < before, "locals depend on each other");
     }
 
-    // Emit the locals in dependency order
+    Hoisted {
+        locals,
+        root,
+        sizes,
+    }
+}
+
+/// The statements that declare the locals (in dependency order) then return the root
+pub fn emit_body(hoisted: &Hoisted) -> Result<String> {
+    let Hoisted {
+        locals,
+        root,
+        sizes,
+    } = hoisted;
     let mut emitted: Vec<String> = Vec::new();
     let mut code = String::new();
     /// Writes into `code` the declaration of every local that `e` uses, the ones they depend on first.
@@ -92,8 +119,8 @@ pub fn optimized_body(expr: &Expr, variables: &[(&str, usize)]) -> Result<String
         }
         Ok(())
     }
-    emit(&root, &locals, &sizes, &mut emitted, &mut code)?;
-    code.push_str(&format!("return {};", expr_to_glsl(&root, true)?));
+    emit(root, locals, sizes, &mut emitted, &mut code)?;
+    code.push_str(&format!("return {};", expr_to_glsl(root, true)?));
     Ok(code)
 }
 

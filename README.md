@@ -25,3 +25,18 @@ cargo run --release # or without the --release to build and run the debug versio
   Use the results from above to combine everything into a compilable shader that is then sent to the GPU
 
 For now, the program only uses a fragment shader for the rendering. the whole scene is rendered onto a triangle that fills the whole screen
+
+
+## Optimisations
+
+An interesting part of this project is the optimisation. There are a few steps to this, implemented roughly in this order :
+- Precomputing the operations involving constants
+- Extracting the vectors swizzled with only one component
+- Applying math operaitons like sin, cos, ... inside vectors too
+- Hoisting repeated expression out of the big lines, and into variables.
+- Doing the same thing inside the hoisted expressions
+- Using automatic derivation by walking the expression trees to get an exact formula for normals
+
+This last point is not as beneficial as it seems, because the formula for the 3D derivative often involves a lot more operations than the straightforward evaluation used in the approximate method, and makes it very difficult to guess "smart" formula that don't treat the 3 components of the vectors as separate variables.
+
+For that reason, I introduced a cost calculator that checks which version of the calculation is the most efficient, and discards the "slowest" one. This proved to be quite challenging because there are many more factors that influence the speed at which the shader runs, and for my use case it doesn't look like operation speed has anything to do with how fast it runs.

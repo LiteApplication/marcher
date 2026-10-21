@@ -26,7 +26,7 @@ use crate::{
             Evaluable, MAX_INLINE_DEPTH, Vec3, constant_floats, expand_arguments, expand_functions,
         },
     },
-    precompute::{normal, optimize},
+    precompute::{cost, normal, optimize},
 };
 
 /// What an expression of shapes and objects gives
@@ -139,10 +139,11 @@ fn float_shape(expr: &Expr, namespace: &Namespace) -> Result<Value> {
     Evaluable::<f32>::from_expr(expr, namespace)
         .context("a value can only be a shape if it is a float")?;
     let body = optimize::optimized_body(&expanded, &[("ray", 3)])?;
-    let shape = Shape::from_function("value", Vec::new(), &body);
+    let shape = Shape::from_function("value", Vec::new(), &body)
+        .with_cost(Some(cost::body_cost(&expanded, &[("ray", 3)])));
     Ok(Value::Shape(
         match normal::distance_gradient_body(&expanded) {
-            Some(gradient) => shape.with_gradient("value", &gradient),
+            Some(gradient) => shape.with_gradient("value", &gradient.body, gradient.cost),
             None => shape,
         },
     ))
@@ -343,8 +344,15 @@ fn union(args: &[Arg], namespace: &Namespace, depth: usize) -> Result<Value> {
     });
     // The gradient is the one of the closest shape
     let gradients: Option<Vec<&str>> = shapes.iter().map(Shape::gradient).collect();
-    let shape = match gradients {
-        Some(gradients) => {
+    // Every distance is computed, but only the gradient of the closest shape
+    let costs: Option<Vec<f32>> = shapes.iter().map(Shape::cost).collect();
+    let shape = shape.with_cost(
+        costs
+            .as_ref()
+            .map(|costs| costs.iter().sum::<f32>() + (shapes.len() - 1) as f32),
+    );
+    let shape = match (gradients, costs) {
+        (Some(gradients), Some(costs)) => {
             let mut body = format!(
                 "float closest = {}(ray);\n    vec3 g = {}(ray);\n",
                 shapes[0].entry(),
@@ -357,9 +365,14 @@ fn union(args: &[Arg], namespace: &Namespace, depth: usize) -> Result<Value> {
                 );
             }
             body += "    return g;";
-            shape.with_gradient("union", &body)
+            let slowest = shapes
+                .iter()
+                .filter_map(Shape::gradient_cost)
+                .fold(0.0, f32::max);
+            let cost = costs.iter().sum::<f32>() + slowest;
+            shape.with_gradient("union", &body, cost)
         }
-        None => shape,
+        _ => shape,
     };
     Ok(Value::Shape(shape.with_bound(bound)))
 }
@@ -553,29 +566,44 @@ fn shape_modifier(
             let mut sizes = vec![("ray", 3)];
             sizes.extend(names.iter().map(|n| (n.as_str(), 1)));
             let body = optimize::optimized_body(&expanded, &sizes)?;
+            // Every shape is computed once, then the body combines them
+            let costs: Option<Vec<f32>> = shapes.iter().map(Shape::cost).collect();
             let combined = Shape::combine("modified", &shapes, Vec::new(), |e| {
                 format!("{}{body}", locals(e))
-            });
+            })
+            .with_cost(
+                costs
+                    .as_ref()
+                    .map(|costs| costs.iter().sum::<f32>() + cost::body_cost(&expanded, &sizes)),
+            );
             // The gradient of the result needs the one of every shape
             let gradients: Option<Vec<&str>> = shapes.iter().map(Shape::gradient).collect();
-            let gradient = gradients.and_then(|gradients| {
-                let body = normal::combination_gradient_body(
+            let gradient = gradients.zip(costs).and_then(|(gradients, costs)| {
+                let code = normal::combination_gradient_body(
                     &expanded,
                     &names.iter().map(String::as_str).collect::<Vec<_>>(),
                 )?;
+                // every shape is asked for its distance and its gradient
+                let gradient_cost = code.cost
+                    + costs.iter().sum::<f32>()
+                    + shapes.iter().filter_map(Shape::gradient_cost).sum::<f32>();
+                let body = code.body;
                 let gradient_locals: String = names
                     .iter()
                     .zip(&gradients)
                     .map(|(name, gradient)| format!("vec3 g_{name} = {gradient}(ray);\n    "))
                     .collect();
-                Some(format!(
-                    "{}{gradient_locals}{body}",
-                    locals(&shapes.iter().map(Shape::entry).collect::<Vec<_>>())
+                Some((
+                    format!(
+                        "{}{gradient_locals}{body}",
+                        locals(&shapes.iter().map(Shape::entry).collect::<Vec<_>>())
+                    ),
+                    gradient_cost,
                 ))
             });
             Ok(Value::Shape(
                 match gradient {
-                    Some(gradient) => combined.with_gradient("modified", &gradient),
+                    Some((gradient, cost)) => combined.with_gradient("modified", &gradient, cost),
                     None => combined,
                 }
                 .with_bound(bound),
@@ -937,5 +965,16 @@ mod tests {
         let scene = ns.scene("A").unwrap();
         let code = scene.all_object()[0].get_normal_function();
         assert!(code.contains("NORMAL_CALCULATION_VECTOR"), "{code}");
+    }
+
+    #[test]
+    fn the_estimation_is_used_when_the_gradient_is_more_expensive() {
+        // the gradient of every part is computed, which costs more than computing the distance 4 times
+        let code =
+            normal_code("Box().union_smooth(Sphere(), 0.3).subtract(Cylinder()).intersect(Box())");
+        assert!(code.contains("NORMAL_CALCULATION_VECTOR"), "{code}");
+        assert!(!code.contains("grad_"), "{code}");
+        // while a simple shape keeps the exact one
+        assert!(normal_code("Sphere()").contains("grad_"));
     }
 }

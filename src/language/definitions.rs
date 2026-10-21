@@ -22,7 +22,7 @@ use crate::{
         resolve::Namespace,
         values::{Evaluable, constant_floats, expand_functions},
     },
-    precompute::{normal, optimize},
+    precompute::{cost, normal, optimize},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +407,7 @@ impl Definition {
                 // in a function of its own since a transformation is an expression
                 let expanded = expand_functions(&output, namespace, 0).with_context(context)?;
                 let body = optimize::optimized_body(&expanded, &[("ray", 3)])?;
+                let cost = cost::body_cost(&expanded, &[("ray", 3)]);
                 let transformation = if body.starts_with("return ") {
                     RayTransformation::new(evaluable.to_glsl())
                 } else {
@@ -419,13 +420,15 @@ impl Definition {
                 };
                 // the gradient of the objects it transforms needs its derivative
                 Ok(match normal::jacobian_body(&expanded) {
-                    Some(body) => {
+                    Some(jacobian) => {
                         let name = format!("jacobian_{}_{}", self.name, get_new_id());
-                        let function = format!("mat3 {name}(vec3 ray) {{\n    {body}\n}}");
-                        transformation.with_jacobian(name, function)
+                        let function =
+                            format!("mat3 {name}(vec3 ray) {{\n    {}\n}}", jacobian.body);
+                        transformation.with_jacobian(name, function, jacobian.cost)
                     }
                     None => transformation,
-                })
+                }
+                .with_cost(cost))
             }
             DefinitionBody::Glsl(code) => {
                 let mut values = HashMap::new();

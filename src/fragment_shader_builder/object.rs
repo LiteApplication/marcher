@@ -1,4 +1,5 @@
 use crate::fragment_shader_builder::materials::Material;
+use crate::precompute::cost;
 use std::fmt::Debug;
 use std::{rc::Rc, sync::Mutex};
 
@@ -197,9 +198,11 @@ pub struct RayTransformation {
     /// (name, code) of the functions that the expression calls
     functions: Vec<(String, String)>,
     /// Name of the glsl function `mat3 name(vec3 ray)` whose columns are the gradients of the
-    /// components of the expression, known when the expression could be differentiated.
+    /// components of the expression, known when the expression could be differentiated, and its cost.
     /// It is what lets the normal of an object be computed exactly, see [`Shape::gradient`].
-    jacobian: Option<String>,
+    jacobian: Option<(String, f32)>,
+    /// How expensive the expression is, see [`cost`](crate::precompute::cost). Unknown for glsl.
+    cost: Option<f32>,
     /// How the transformation moves a point, known for some standard transformers only
     placement: Option<Placement>,
     /// The name of the transformer, for the messages
@@ -267,6 +270,7 @@ impl RayTransformation {
             expression,
             functions,
             jacobian: None,
+            cost: None,
             placement: None,
             name: String::new(),
         }
@@ -274,9 +278,16 @@ impl RayTransformation {
 
     /// Gives the glsl function `mat3 name(vec3 ray)` (its `code`) whose columns are the gradients of the
     /// x, y and z of the expression with respect to `ray`.
-    pub fn with_jacobian(mut self, name: String, code: String) -> Self {
+    /// `cost` is how expensive that function is.
+    pub fn with_jacobian(mut self, name: String, code: String, cost: f32) -> Self {
         self.functions.push((name.clone(), code));
-        self.jacobian = Some(name);
+        self.jacobian = Some((name, cost));
+        self
+    }
+
+    /// Sets how expensive the expression is, see [`cost`](crate::precompute::cost).
+    pub fn with_cost(mut self, cost: f32) -> Self {
+        self.cost = Some(cost);
         self
     }
 
@@ -309,8 +320,12 @@ pub struct Shape {
     entry: String,
     bound: Bound,
     /// Name of the function `vec3 name(vec3 ray)` (one of `functions`) that gives the gradient of the
-    /// entry, which is the direction of the normal. Known when the shape was built from expressions.
-    gradient: Option<String>,
+    /// entry, which is the direction of the normal, and how expensive it is. Known when the shape was
+    /// built from expressions.
+    gradient: Option<(String, f32)>,
+    /// How expensive the entry is, see [`cost`](crate::precompute::cost). Known when the shape was
+    /// built from expressions, always when it has a gradient.
+    cost: Option<f32>,
 }
 
 /// Adds to `into` the functions of `from` whose name is not already in it, keeping their order.
@@ -336,16 +351,29 @@ impl Shape {
             entry: name,
             bound: Bound::Unbounded,
             gradient: None,
+            cost: None,
         }
+    }
+
+    /// Sets how expensive the entry is, see [`cost`](crate::precompute::cost).
+    pub fn with_cost(mut self, cost: Option<f32>) -> Self {
+        self.cost = cost;
+        self
+    }
+
+    /// How expensive the entry is, if it is known.
+    pub fn cost(&self) -> Option<f32> {
+        self.cost
     }
 
     /// Gives the shape its gradient: `body` (statements ending with a return, using `ray`) is the body of
     /// a function that returns the gradient of the entry. It can call the functions of the shape.
-    pub fn with_gradient(mut self, prefix: &str, body: &str) -> Self {
+    /// `cost` is how expensive that function is.
+    pub fn with_gradient(mut self, prefix: &str, body: &str, cost: f32) -> Self {
         let name = format!("grad_{prefix}_{}", get_new_id());
         let code = format!("vec3 {name}(vec3 ray) {{\n    {body}\n}}");
         self.functions.push((name.clone(), code));
-        self.gradient = Some(name);
+        self.gradient = Some((name, cost));
         self
     }
 
@@ -356,7 +384,12 @@ impl Shape {
 
     /// The name of the glsl function that gives the gradient of the shape, if it is known.
     pub fn gradient(&self) -> Option<&str> {
-        self.gradient.as_deref()
+        self.gradient.as_ref().map(|(name, _)| name.as_str())
+    }
+
+    /// How expensive the function of [`gradient`](Self::gradient) is.
+    pub fn gradient_cost(&self) -> Option<f32> {
+        self.gradient.as_ref().map(|(_, cost)| *cost)
     }
 
     /// Sets the [`Bound`] of the shape, which is [`Bound::Unbounded`] until then.
@@ -390,6 +423,7 @@ impl Shape {
     pub fn transformed(&self, transformation: &RayTransformation) -> Self {
         let mut functions = self.functions.clone();
         merge_functions(&mut functions, transformation.functions());
+        let cost = self.cost.zip(transformation.cost).map(|(a, b)| a + b);
         let shape = Self::from_function(
             "transformed",
             functions,
@@ -397,16 +431,20 @@ impl Shape {
                 "ray = {};\n    return {}(ray);",
                 transformation.expression, self.entry
             ),
-        );
+        )
+        .with_cost(cost);
         // chain rule: the gradient of f(T(ray)) is J * gradient(f)(T(ray)), J having the gradients of T as columns
-        match (&self.gradient, &transformation.jacobian) {
-            (Some(gradient), Some(jacobian)) => shape.with_gradient(
-                "transformed",
-                &format!(
-                    "mat3 jacobian = {jacobian}(ray);\n    ray = {};\n    return jacobian * {gradient}(ray);",
-                    transformation.expression
-                ),
-            ),
+        match (&self.gradient, &transformation.jacobian, transformation.cost) {
+            (Some((gradient, gradient_cost)), Some((jacobian, jacobian_cost)), Some(applied)) => {
+                shape.with_gradient(
+                    "transformed",
+                    &format!(
+                        "mat3 jacobian = {jacobian}(ray);\n    ray = {};\n    return jacobian * {gradient}(ray);",
+                        transformation.expression
+                    ),
+                    gradient_cost + jacobian_cost + applied + cost::MAT3_TIMES_VEC3,
+                )
+            }
             _ => shape,
         }
         .with_bound(self.bound.moved(transformation.placement))
@@ -513,8 +551,10 @@ pub struct ArbitraryObject {
     id: u32,
     bound: Bound,
     group: Option<u32>,
-    /// The gradient of the shape (see [`Shape::gradient`]), before the transformations of the object
-    gradient: Option<String>,
+    /// The gradient of the shape (see [`Shape::gradient`]) and its cost, before the transformations of the object
+    gradient: Option<(String, f32)>,
+    /// How expensive the SDF is, with the transformations, if it is known
+    sdf_cost: Option<f32>,
 }
 
 impl ArbitraryObject {
@@ -531,6 +571,7 @@ impl ArbitraryObject {
             bound: Bound::Unbounded,
             group: None,
             gradient: None,
+            sdf_cost: None,
         }
     }
 
@@ -541,6 +582,7 @@ impl ArbitraryObject {
         object.helper_functions = shape.functions;
         object.bound = shape.bound;
         object.gradient = shape.gradient;
+        object.sdf_cost = shape.cost;
         object
     }
 
@@ -554,6 +596,7 @@ impl ArbitraryObject {
     pub fn add_ray_transformation(&mut self, transformation: RayTransformation) {
         merge_functions(&mut self.helper_functions, transformation.functions());
         self.bound = self.bound.moved(transformation.placement);
+        self.sdf_cost = self.sdf_cost.zip(transformation.cost).map(|(a, b)| a + b);
         self.ray_transformations.push(transformation);
     }
 
@@ -605,24 +648,40 @@ impl SceneObject for ArbitraryObject {
     /// The exact normal when the gradient of the shape and the jacobian of every transformation are known,
     /// otherwise the estimation of the default implementation.
     fn get_normal_function(&self) -> String {
-        let jacobians: Option<Vec<&String>> = self
+        let estimated = || {
+            finite_difference_normal(&self.get_normal_function_name(), &self.get_function_name())
+        };
+        let jacobians: Option<Vec<&(String, f32)>> = self
             .ray_transformations
             .iter()
             .map(|t| t.jacobian.as_ref())
             .collect();
-        let (Some(gradient), Some(jacobians)) = (&self.gradient, jacobians) else {
-            return finite_difference_normal(
-                &self.get_normal_function_name(),
-                &self.get_function_name(),
-            );
+        let (Some((gradient, gradient_cost)), Some(jacobians), Some(sdf_cost)) =
+            (&self.gradient, jacobians, self.sdf_cost)
+        else {
+            return estimated();
         };
+        // The exact normal runs the gradient, and every transformation with its jacobian. Estimating it
+        // runs the whole distance several times, it is better when the gradient is more complicated than that.
+        let exact_cost = gradient_cost
+            + self
+                .ray_transformations
+                .iter()
+                .zip(&jacobians)
+                .map(|(t, (_, jacobian_cost))| {
+                    t.cost.unwrap_or(0.0) + jacobian_cost + cost::MAT3_TIMES_VEC3
+                })
+                .sum::<f32>();
+        if !cost::exact_normal_is_cheaper(exact_cost, sdf_cost) {
+            return estimated();
+        }
         // Same order as the SDF: the last transformation added is applied first. J1 J2 ... Jn gradient(rayn)
         let steps: String = self
             .ray_transformations
             .iter()
             .zip(&jacobians)
             .rev()
-            .map(|(t, jacobian)| {
+            .map(|(t, (jacobian, _))| {
                 format!(
                     "    jacobian = jacobian * {jacobian}(ray);\n    ray = {};\n",
                     t.expression

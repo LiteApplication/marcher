@@ -7,10 +7,26 @@
 use crate::{
     language::parser::{BinOp, Expr},
     precompute::{
+        cost::hoisted_cost,
         differentiate::gradient,
-        optimize::{constant, optimized_body},
+        optimize::{constant, emit_body, hoist},
     },
 };
+
+/// The body of a glsl function, and how expensive it is to run it (see [`cost`](super::cost))
+pub struct Code {
+    pub body: String,
+    pub cost: f32,
+}
+
+/// The code for `expr`, whose repeated parts are computed once
+fn code(expr: &Expr, variables: &[(&str, usize)]) -> Option<Code> {
+    let hoisted = hoist(expr, variables);
+    Some(Code {
+        cost: hoisted_cost(&hoisted),
+        body: emit_body(&hoisted).ok()?,
+    })
+}
 
 fn sizes(variables: &[(&str, usize)]) -> Vec<(String, usize)> {
     variables.iter().map(|(n, s)| (n.to_string(), *s)).collect()
@@ -18,15 +34,15 @@ fn sizes(variables: &[(&str, usize)]) -> Vec<(String, usize)> {
 
 /// The body of a function `vec3 f(vec3 ray)` that returns the gradient of `distance`, a float
 /// expression of `ray` whose functions are already expanded.
-pub fn distance_gradient_body(distance: &Expr) -> Option<String> {
+pub fn distance_gradient_body(distance: &Expr) -> Option<Code> {
     let variables = [("ray", 3)];
     let gradient = gradient(distance, "ray", &sizes(&variables)).ok()?;
-    optimized_body(&gradient, &variables).ok()
+    code(&gradient, &variables)
 }
 
 /// The body of a function `mat3 f(vec3 ray)` for the vec3 expression `transformed`, whose columns are
 /// the gradients of its x, y and z with respect to `ray`.
-pub fn jacobian_body(transformed: &Expr) -> Option<String> {
+pub fn jacobian_body(transformed: &Expr) -> Option<Code> {
     let variables = [("ray", 3)];
     let sizes = sizes(&variables);
     let mut columns = Vec::new();
@@ -40,16 +56,19 @@ pub fn jacobian_body(transformed: &Expr) -> Option<String> {
         };
         columns.extend(partials);
     }
-    let body = optimized_body(&Expr::Tuple(columns), &variables).ok()?;
+    let Code { body, cost } = code(&Expr::Tuple(columns), &variables)?;
     // The nine values are written as a `vec9`, which is the constructor of a `mat3` with the columns one after the other
     let (locals, last) = body.rsplit_once("return vec9(")?;
-    Some(format!("{locals}return mat3({last}"))
+    Some(Code {
+        body: format!("{locals}return mat3({last}"),
+        cost,
+    })
 }
 
 /// The body of a function `vec3 f(vec3 ray)` for a shape made from other shapes, whose distance is
 /// `combination`, an expression of `ray` and of the distances of `shapes`. The body can use the
 /// gradient of each shape as the variable `g_{name}`.
-pub fn combination_gradient_body(combination: &Expr, shapes: &[&str]) -> Option<String> {
+pub fn combination_gradient_body(combination: &Expr, shapes: &[&str]) -> Option<Code> {
     let mut variables = vec![("ray", 3)];
     variables.extend(shapes.iter().map(|name| (*name, 1)));
     let names: Vec<String> = shapes.iter().map(|name| format!("g_{name}")).collect();
@@ -72,7 +91,7 @@ pub fn combination_gradient_body(combination: &Expr, shapes: &[&str]) -> Option<
         };
     }
     variables.extend(names.iter().map(|name| (name.as_str(), 3)));
-    optimized_body(&total, &variables).ok()
+    code(&total, &variables)
 }
 
 #[cfg(test)]
@@ -91,7 +110,9 @@ mod tests {
 
     #[test]
     fn gradient_of_a_sphere() {
-        let body = distance_gradient_body(&parse("length(ray) - 1")).unwrap();
+        let body = distance_gradient_body(&parse("length(ray) - 1"))
+            .unwrap()
+            .body;
         assert!(body.contains("length(ray)"), "{body}");
         assert!(!body.contains("dot"), "{body}");
         assert!(distance_gradient_body(&parse("smoothstep(0, 1, ray.x)")).is_none());
@@ -99,7 +120,7 @@ mod tests {
 
     #[test]
     fn jacobian_of_a_translation_is_the_identity() {
-        let body = jacobian_body(&parse("ray - (1, 2, 3)")).unwrap();
+        let body = jacobian_body(&parse("ray - (1, 2, 3)")).unwrap().body;
         assert_eq!(
             body,
             "return mat3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);"
@@ -109,10 +130,14 @@ mod tests {
     #[test]
     fn gradient_of_a_combination_uses_the_gradients_of_the_shapes() {
         // intersect
-        let body = combination_gradient_body(&parse("max(a, b)"), &["a", "b"]).unwrap();
+        let body = combination_gradient_body(&parse("max(a, b)"), &["a", "b"])
+            .unwrap()
+            .body;
         assert!(body.contains("g_a") && body.contains("g_b"), "{body}");
         // a shape that is not used has no part in it
-        let body = combination_gradient_body(&parse("a * 2"), &["a", "b"]).unwrap();
+        let body = combination_gradient_body(&parse("a * 2"), &["a", "b"])
+            .unwrap()
+            .body;
         assert!(body.contains("g_a") && !body.contains("g_b"), "{body}");
     }
 }
