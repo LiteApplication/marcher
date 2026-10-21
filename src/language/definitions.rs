@@ -22,7 +22,7 @@ use crate::{
         resolve::Namespace,
         values::{Evaluable, constant_floats, expand_functions},
     },
-    precompute::optimize,
+    precompute::{normal, optimize},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,7 +395,7 @@ impl Definition {
         let mut scope = bind_arguments(&params, args).with_context(context)?;
         let ray = self.params.iter().find(|p| p.ty == ParamType::Ray);
 
-        let expression = match &self.body {
+        match &self.body {
             DefinitionBody::Expressions(body) => {
                 if let Some(ray) = ray {
                     scope.insert(ray.name.clone(), Expr::Path(vec!["ray".to_string()]));
@@ -407,16 +407,25 @@ impl Definition {
                 // in a function of its own since a transformation is an expression
                 let expanded = expand_functions(&output, namespace, 0).with_context(context)?;
                 let body = optimize::optimized_body(&expanded, &[("ray", 3)])?;
-                if body.starts_with("return ") {
-                    evaluable.to_glsl()
+                let transformation = if body.starts_with("return ") {
+                    RayTransformation::new(evaluable.to_glsl())
                 } else {
                     let name = format!("transform_{}_{}", self.name, get_new_id());
                     let function = format!("vec3 {name}(vec3 ray) {{\n    {body}\n}}");
-                    return Ok(RayTransformation::with_functions(
+                    RayTransformation::with_functions(
                         format!("{name}(ray)"),
                         vec![(name, function)],
-                    ));
-                }
+                    )
+                };
+                // the gradient of the objects it transforms needs its derivative
+                Ok(match normal::jacobian_body(&expanded) {
+                    Some(body) => {
+                        let name = format!("jacobian_{}_{}", self.name, get_new_id());
+                        let function = format!("mat3 {name}(vec3 ray) {{\n    {body}\n}}");
+                        transformation.with_jacobian(name, function)
+                    }
+                    None => transformation,
+                })
             }
             DefinitionBody::Glsl(code) => {
                 let mut values = HashMap::new();
@@ -469,8 +478,7 @@ impl Definition {
                     }
                 }
             }
-        };
-        Ok(RayTransformation::new(expression))
+        }
     }
 }
 

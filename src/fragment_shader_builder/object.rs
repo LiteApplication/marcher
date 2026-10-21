@@ -105,6 +105,20 @@ impl Bound {
     }
 }
 
+/// The glsl function `vec3 name(vec3 ray)` that estimates the normal of the SDF `sdf`
+/// (`float sdf(vec3 ray)`) with finite differences.
+pub fn finite_difference_normal(name: &str, sdf: &str) -> String {
+    // Tetrahedron technique: 4 evaluations instead of 6
+    format!(
+        "vec3 {name}(vec3 ray) {{
+    return normalize(vec3(1.0, -1.0, -1.0) * {sdf}(ray + vec3(1.0, -1.0, -1.0) * NORMAL_CALCULATION_VECTOR.x)
+        + vec3(-1.0, -1.0, 1.0) * {sdf}(ray + vec3(-1.0, -1.0, 1.0) * NORMAL_CALCULATION_VECTOR.x)
+        + vec3(-1.0, 1.0, -1.0) * {sdf}(ray + vec3(-1.0, 1.0, -1.0) * NORMAL_CALCULATION_VECTOR.x)
+        + vec3(1.0) * {sdf}(ray + vec3(1.0) * NORMAL_CALCULATION_VECTOR.x));
+}}"
+    )
+}
+
 /// This is implemented by objects we want represented inside the signed distance field
 pub trait SceneObject: Debug {
     /// Where the surface is, if known, see [`Bound`]
@@ -128,18 +142,22 @@ pub trait SceneObject: Debug {
     fn get_material_name(&self) -> Option<String> {
         None
     }
-    /// Same as [get_sdf], here we define a default value to compute the normal automatically for shapes that don't define it
-    /// It is still more efficient to define it exactly.
+    /// The glsl expression of the normal (a unit vector) of the surface at `ray`: a call to the
+    /// function defined by [`get_normal_function`](Self::get_normal_function).
     fn get_normal(&self) -> String {
-        let func_name = self.get_function_name();
-        // Tetrahedron technique: 4 evaluations instead of 6
-        format!(
-            "normalize(vec3(1.0, -1.0, -1.0) * {func}(ray + vec3(1.0, -1.0, -1.0) * NORMAL_CALCULATION_VECTOR.x)
-                    + vec3(-1.0, -1.0, 1.0) * {func}(ray + vec3(-1.0, -1.0, 1.0) * NORMAL_CALCULATION_VECTOR.x)
-                    + vec3(-1.0, 1.0, -1.0) * {func}(ray + vec3(-1.0, 1.0, -1.0) * NORMAL_CALCULATION_VECTOR.x)
-                    + vec3(1.0) * {func}(ray + vec3(1.0) * NORMAL_CALCULATION_VECTOR.x))",
-            func = func_name
-        )
+        format!("{}(ray)", self.get_normal_function_name())
+    }
+
+    /// Name of the glsl function `vec3 name(vec3 ray)` that gives the normal of this object.
+    fn get_normal_function_name(&self) -> String {
+        format!("normal_{}", self.get_function_name())
+    }
+
+    /// Defines [`get_normal_function_name`](Self::get_normal_function_name). By default the normal is
+    /// estimated from the SDF with finite differences, an object that knows its gradient should
+    /// override this (it is cheaper and exact).
+    fn get_normal_function(&self) -> String {
+        finite_difference_normal(&self.get_normal_function_name(), &self.get_function_name())
     }
 
     /// If the SDF function is too complicated to fit into one line, you can define this
@@ -178,6 +196,10 @@ pub struct RayTransformation {
     expression: String,
     /// (name, code) of the functions that the expression calls
     functions: Vec<(String, String)>,
+    /// Name of the glsl function `mat3 name(vec3 ray)` whose columns are the gradients of the
+    /// components of the expression, known when the expression could be differentiated.
+    /// It is what lets the normal of an object be computed exactly, see [`Shape::gradient`].
+    jacobian: Option<String>,
     /// How the transformation moves a point, known for some standard transformers only
     placement: Option<Placement>,
     /// The name of the transformer, for the messages
@@ -244,9 +266,18 @@ impl RayTransformation {
         Self {
             expression,
             functions,
+            jacobian: None,
             placement: None,
             name: String::new(),
         }
+    }
+
+    /// Gives the glsl function `mat3 name(vec3 ray)` (its `code`) whose columns are the gradients of the
+    /// x, y and z of the expression with respect to `ray`.
+    pub fn with_jacobian(mut self, name: String, code: String) -> Self {
+        self.functions.push((name.clone(), code));
+        self.jacobian = Some(name);
+        self
     }
 
     /// Sets the `name` of the transformer (used in warnings) and, when it is known, its [`Placement`],
@@ -277,6 +308,9 @@ pub struct Shape {
     functions: Vec<(String, String)>,
     entry: String,
     bound: Bound,
+    /// Name of the function `vec3 name(vec3 ray)` (one of `functions`) that gives the gradient of the
+    /// entry, which is the direction of the normal. Known when the shape was built from expressions.
+    gradient: Option<String>,
 }
 
 /// Adds to `into` the functions of `from` whose name is not already in it, keeping their order.
@@ -301,7 +335,28 @@ impl Shape {
             functions,
             entry: name,
             bound: Bound::Unbounded,
+            gradient: None,
         }
+    }
+
+    /// Gives the shape its gradient: `body` (statements ending with a return, using `ray`) is the body of
+    /// a function that returns the gradient of the entry. It can call the functions of the shape.
+    pub fn with_gradient(mut self, prefix: &str, body: &str) -> Self {
+        let name = format!("grad_{prefix}_{}", get_new_id());
+        let code = format!("vec3 {name}(vec3 ray) {{\n    {body}\n}}");
+        self.functions.push((name.clone(), code));
+        self.gradient = Some(name);
+        self
+    }
+
+    /// The name of the glsl function `float entry(vec3 ray)` that gives the distance to the shape.
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    /// The name of the glsl function that gives the gradient of the shape, if it is known.
+    pub fn gradient(&self) -> Option<&str> {
+        self.gradient.as_deref()
     }
 
     /// Sets the [`Bound`] of the shape, which is [`Bound::Unbounded`] until then.
@@ -335,14 +390,25 @@ impl Shape {
     pub fn transformed(&self, transformation: &RayTransformation) -> Self {
         let mut functions = self.functions.clone();
         merge_functions(&mut functions, transformation.functions());
-        Self::from_function(
+        let shape = Self::from_function(
             "transformed",
             functions,
             &format!(
                 "ray = {};\n    return {}(ray);",
                 transformation.expression, self.entry
             ),
-        )
+        );
+        // chain rule: the gradient of f(T(ray)) is J * gradient(f)(T(ray)), J having the gradients of T as columns
+        match (&self.gradient, &transformation.jacobian) {
+            (Some(gradient), Some(jacobian)) => shape.with_gradient(
+                "transformed",
+                &format!(
+                    "mat3 jacobian = {jacobian}(ray);\n    ray = {};\n    return jacobian * {gradient}(ray);",
+                    transformation.expression
+                ),
+            ),
+            _ => shape,
+        }
         .with_bound(self.bound.moved(transformation.placement))
     }
 }
@@ -447,6 +513,8 @@ pub struct ArbitraryObject {
     id: u32,
     bound: Bound,
     group: Option<u32>,
+    /// The gradient of the shape (see [`Shape::gradient`]), before the transformations of the object
+    gradient: Option<String>,
 }
 
 impl ArbitraryObject {
@@ -462,6 +530,7 @@ impl ArbitraryObject {
             id: get_new_id(),
             bound: Bound::Unbounded,
             group: None,
+            gradient: None,
         }
     }
 
@@ -471,6 +540,7 @@ impl ArbitraryObject {
         let mut object = Self::new(format!("return {}(ray);", shape.entry), material);
         object.helper_functions = shape.functions;
         object.bound = shape.bound;
+        object.gradient = shape.gradient;
         object
     }
 
@@ -530,6 +600,44 @@ impl SceneObject for ArbitraryObject {
     /// The name of the material in the language, if it was set.
     fn get_material_name(&self) -> Option<String> {
         self.material_name.clone()
+    }
+
+    /// The exact normal when the gradient of the shape and the jacobian of every transformation are known,
+    /// otherwise the estimation of the default implementation.
+    fn get_normal_function(&self) -> String {
+        let jacobians: Option<Vec<&String>> = self
+            .ray_transformations
+            .iter()
+            .map(|t| t.jacobian.as_ref())
+            .collect();
+        let (Some(gradient), Some(jacobians)) = (&self.gradient, jacobians) else {
+            return finite_difference_normal(
+                &self.get_normal_function_name(),
+                &self.get_function_name(),
+            );
+        };
+        // Same order as the SDF: the last transformation added is applied first. J1 J2 ... Jn gradient(rayn)
+        let steps: String = self
+            .ray_transformations
+            .iter()
+            .zip(&jacobians)
+            .rev()
+            .map(|(t, jacobian)| {
+                format!(
+                    "    jacobian = jacobian * {jacobian}(ray);\n    ray = {};\n",
+                    t.expression
+                )
+            })
+            .collect();
+        format!(
+            "vec3 {name}(vec3 ray) {{
+    mat3 jacobian = mat3(1.0);
+{steps}    vec3 g = jacobian * {gradient}(ray);
+    float l = length(g);
+    return l > 1e-12 ? g / l : vec3(0.0, 1.0, 0.0);
+}}",
+            name = self.get_normal_function_name()
+        )
     }
 
     /// Writes `float sdf_{id}(vec3 ray)`: first one `ray = <expression>;` per transformation, the last

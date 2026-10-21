@@ -206,6 +206,17 @@ const float LIGHT_RADII[{size}] = float[{size}]({radii});",
         )
     }
 
+    /// The glsl that the shaders need to compute normals: the step of the finite differences, and one
+    /// function per object (see [`SceneObject::get_normal_function`]). Has to come after the SDF functions.
+    pub fn normal_functions(&self) -> String {
+        let mut code = String::from("#define NORMAL_CALCULATION_VECTOR vec2(0.001, 0.0)");
+        for object in &self.scene_objects {
+            code += "\n";
+            code += &object.get_normal_function();
+        }
+        code
+    }
+
     /// Finds the object that is the closest to `ray`, so that overlapping objects don't depend on
     /// their order, and gives the material and the normal of that object if it is close enough.
     pub fn collision_checks(&self) -> String {

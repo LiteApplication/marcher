@@ -39,9 +39,24 @@ pub fn optimized_body(expr: &Expr, variables: &[(&str, usize)]) -> Result<String
         locals.push((name, target));
     }
 
-    for (name, e) in &locals {
-        let components = components(e, &sizes);
-        sizes.push((name.clone(), components));
+    // A local can use the ones that were hoisted after it, so its size is known once theirs are
+    let mut unknown: Vec<&(String, Expr)> = locals.iter().collect();
+    while !unknown.is_empty() {
+        let before = unknown.len();
+        unknown.retain(|(name, e)| {
+            let mut used = Vec::new();
+            paths(e, &mut used);
+            let ready = used
+                .iter()
+                .all(|u| sizes.iter().any(|(n, _)| n == u) || !locals.iter().any(|(n, _)| n == u));
+            if ready {
+                let components = components(e, &sizes);
+                sizes.push((name.clone(), components));
+            }
+            !ready
+        });
+        // a cycle cannot happen, a local only uses the ones that were hoisted out of it
+        assert!(unknown.len() < before, "locals depend on each other");
     }
 
     // Emit the locals in dependency order
@@ -178,7 +193,7 @@ fn paths(e: &Expr, out: &mut Vec<String>) {
 }
 
 /// Number of components of the value of an expression (1 for a float)
-fn components(e: &Expr, sizes: &[(String, usize)]) -> usize {
+pub(crate) fn components(e: &Expr, sizes: &[(String, usize)]) -> usize {
     match e {
         Expr::Int(_) | Expr::Float(_) => 1,
         Expr::Tuple(items) => items.len(),
@@ -210,7 +225,7 @@ fn components(e: &Expr, sizes: &[(String, usize)]) -> usize {
 //  constant folding
 
 /// The components of `e` if it is a number or a tuple of numbers, `None` if it depends on anything else.
-fn constant(e: &Expr) -> Option<Vec<f32>> {
+pub(crate) fn constant(e: &Expr) -> Option<Vec<f32>> {
     match e {
         Expr::Int(v) => Some(vec![*v as f32]),
         Expr::Float(v) => Some(vec![*v]),

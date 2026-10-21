@@ -9,7 +9,6 @@
 #define SURF_DIST (1.0/256.0)
 #define SURF_DIST_TOLERENCE 1.01
 #define MAX_REFLECTION 10
-#define NORMAL_CALCULATION_VECTOR vec2(0.001, 0.0)
 
 // The collisions that can happen
 {object_collision_id_definition}
@@ -61,21 +60,6 @@ vec3 rotateVector(vec3 vec) {{
 
 // A distance function per object
 {scene_objects_function_definition}
-
-CollisionInfo getCollision(vec3 ray, vec3 rd) {{
-    CollisionInfo collisionInfo;
-
-    // Default values if we miss everything
-    collisionInfo.hit = false;
-    collisionInfo.materialId = 0u;
-    collisionInfo.surfaceNormal = vec3(0.0, 1.0, 0.0);
-    collisionInfo.hitPoint = ray;
-    collisionInfo.viewDir = -rd;
-
-    {collision_checks}
-
-    return collisionInfo;
-}}
 
 // SDF
 float sdf_scene(vec3 ray) {{

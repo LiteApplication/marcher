@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use clap::Parser;
-use fragment_shader_builder::TestFragmentBuilder;
+use fragment_shader_builder::{PregeneratedFragmentBuilder, TestFragmentBuilder};
 use std::path;
 
 #[macro_use]
@@ -39,9 +39,18 @@ struct Args {
     /// Save the shader code to this file, then exit
     #[arg(long, value_name = "FS_OUPUT")]
     fragment_shader_output: Option<path::PathBuf>,
-    /// Fragment shader to start with (depth, normal, pbr, pbr_lights, path_tracing)
+    /// Fragment shader to start with (depth, normal, pbr, pbr_lights, path_tracing). With
+    /// `--shader-file` it is the shader whose settings (`max_steps`...) the loaded file uses.
     #[arg(long, default_value = "pbr_lights")]
     shader: String,
+    /// Use this glsl fragment shader as it is (like the ones from `--fragment-shader-output`), instead of
+    /// generating them from the scene file
+    #[arg(long, value_name = "FILE")]
+    shader_file: Option<path::PathBuf>,
+    /// Measure the frame rate for this many seconds (after a 2 seconds warmup), print it and exit.
+    /// Use `vblank_mode=0` to turn vsync off, or the frame rate will be capped by the screen
+    #[arg(long, value_name = "SECONDS")]
+    benchmark: Option<f32>,
 }
 
 /// Loads the scene called `scene_name` from a scene `file` (resolving its imports), and returns it
@@ -58,7 +67,6 @@ fn load_scene(file: &path::Path, scene_name: &str) -> Result<(MaterialList, Scen
 /// opens the window and runs the app until it is closed.
 fn main() -> Result<()> {
     let args = Args::parse();
-    let (materials, scene) = load_scene(&args.file, &args.scene)?;
     let position = [
         args.camera_position[0],
         args.camera_position[1],
@@ -73,18 +81,29 @@ fn main() -> Result<()> {
         .build()
         .expect("event loop building");
 
-    let fragment_builder = TestFragmentBuilder::new(materials, scene);
+    // Either the shader is given and nothing is generated, or it comes from the scene
+    let fragment_builder: Box<dyn FragmentBuilder> = match &args.shader_file {
+        Some(file) => Box::new(
+            PregeneratedFragmentBuilder::from_file(file, &args.shader)
+                .with_context(|| format!("Unable to read {}", file.display()))?,
+        ),
+        None => {
+            let (materials, scene) = load_scene(&args.file, &args.scene)?;
+            Box::new(TestFragmentBuilder::new(materials, scene))
+        }
+    };
 
     if let Some(fso) = args.fragment_shader_output {
-        fragment_builder.debug_print(fso);
+        fragment_builder.debug_print(fso, &args.shader)?;
     };
 
     let mut app = ui::Application::build(
         &event_loop,
-        fragment_builder,
+        &*fragment_builder,
         camera,
         args.screenshot,
         &args.shader,
+        args.benchmark,
     )
     .expect("could not initialise app");
     event_loop

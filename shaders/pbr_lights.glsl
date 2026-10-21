@@ -9,7 +9,6 @@
 #define SURF_DIST (1.0/1024.0)
 #define SURF_DIST_TOLERENCE ( 1.0 + (2.0 * SURF_DIST ))
 #define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
-#define NORMAL_CALCULATION_VECTOR vec2(0.001, 0.0)
 
 // The collisions that can happen
 {object_collision_id_definition}
@@ -127,6 +126,9 @@ vec3 roughNormal(vec3 N, float roughness, vec3 rd) {{
 
 // A distance function per object
 {scene_objects_function_definition}
+
+// A normal function per object
+{normal_functions}
 
 CollisionInfo getCollision(vec3 ray, vec3 rd) {{
     CollisionInfo collisionInfo;

@@ -26,7 +26,7 @@ use crate::{
             Evaluable, MAX_INLINE_DEPTH, Vec3, constant_floats, expand_arguments, expand_functions,
         },
     },
-    precompute::optimize,
+    precompute::{normal, optimize},
 };
 
 /// What an expression of shapes and objects gives
@@ -139,11 +139,13 @@ fn float_shape(expr: &Expr, namespace: &Namespace) -> Result<Value> {
     Evaluable::<f32>::from_expr(expr, namespace)
         .context("a value can only be a shape if it is a float")?;
     let body = optimize::optimized_body(&expanded, &[("ray", 3)])?;
-    Ok(Value::Shape(Shape::from_function(
-        "value",
-        Vec::new(),
-        &body,
-    )))
+    let shape = Shape::from_function("value", Vec::new(), &body);
+    Ok(Value::Shape(
+        match normal::distance_gradient_body(&expanded) {
+            Some(gradient) => shape.with_gradient("value", &gradient),
+            None => shape,
+        },
+    ))
 }
 
 /// Whether the variable `ray` is used anywhere in an expression whose functions are already expanded.
@@ -339,6 +341,26 @@ fn union(args: &[Arg], namespace: &Namespace, depth: usize) -> Result<Value> {
             .unwrap();
         format!("return {nested};")
     });
+    // The gradient is the one of the closest shape
+    let gradients: Option<Vec<&str>> = shapes.iter().map(Shape::gradient).collect();
+    let shape = match gradients {
+        Some(gradients) => {
+            let mut body = format!(
+                "float closest = {}(ray);\n    vec3 g = {}(ray);\n",
+                shapes[0].entry(),
+                gradients[0]
+            );
+            for (shape, gradient) in shapes.iter().zip(&gradients).skip(1) {
+                body += &format!(
+                    "    {{ float d = {}(ray); if (d < closest) {{ closest = d; g = {gradient}(ray); }} }}\n",
+                    shape.entry()
+                );
+            }
+            body += "    return g;";
+            shape.with_gradient("union", &body)
+        }
+        None => shape,
+    };
     Ok(Value::Shape(shape.with_bound(bound)))
 }
 
@@ -531,10 +553,31 @@ fn shape_modifier(
             let mut sizes = vec![("ray", 3)];
             sizes.extend(names.iter().map(|n| (n.as_str(), 1)));
             let body = optimize::optimized_body(&expanded, &sizes)?;
+            let combined = Shape::combine("modified", &shapes, Vec::new(), |e| {
+                format!("{}{body}", locals(e))
+            });
+            // The gradient of the result needs the one of every shape
+            let gradients: Option<Vec<&str>> = shapes.iter().map(Shape::gradient).collect();
+            let gradient = gradients.and_then(|gradients| {
+                let body = normal::combination_gradient_body(
+                    &expanded,
+                    &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                )?;
+                let gradient_locals: String = names
+                    .iter()
+                    .zip(&gradients)
+                    .map(|(name, gradient)| format!("vec3 g_{name} = {gradient}(ray);\n    "))
+                    .collect();
+                Some(format!(
+                    "{}{gradient_locals}{body}",
+                    locals(&shapes.iter().map(Shape::entry).collect::<Vec<_>>())
+                ))
+            });
             Ok(Value::Shape(
-                Shape::combine("modified", &shapes, Vec::new(), |e| {
-                    format!("{}{body}", locals(e))
-                })
+                match gradient {
+                    Some(gradient) => combined.with_gradient("modified", &gradient),
+                    None => combined,
+                }
                 .with_bound(bound),
             ))
         }
@@ -838,5 +881,61 @@ mod tests {
         let ns = namespace("shape S() { output: S() } scene A { output: S().material(M) }");
         let err = format!("{:#}", ns.scene("A").unwrap_err());
         assert!(err.contains("Recursion limit"), "{err}");
+    }
+
+    /// The text of the glsl function that gives the normal of the only object of a scene
+    fn normal_code(shape_source: &str) -> String {
+        let ns = namespace(&format!(
+            "material M {{}} scene A {{ output: {shape_source}.material(M) }}"
+        ));
+        let scene = ns.scene("A").unwrap();
+        scene.all_object()[0].get_normal_function()
+    }
+
+    #[test]
+    fn normals_of_shapes_made_of_expressions_are_exact() {
+        // a shape, a transformer that has a derivative, and a combination of shapes
+        for source in [
+            "Sphere()",
+            "Box().translate((1, 2, 3))",
+            "Box().rotate((0.1, 0.2, 0.3)).scale(2)",
+            "Box().subtract(Sphere())",
+            "union(Box(), Sphere().translate((1, 0, 0)))",
+            "Box().union_smooth(Sphere(), 0.3).rotate((0, 1, 0))",
+        ] {
+            let code = normal_code(source);
+            assert!(code.contains("grad_"), "{source}: {code}");
+            assert!(
+                !code.contains("NORMAL_CALCULATION_VECTOR"),
+                "{source}: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_is_applied_in_the_order_of_the_transformations() {
+        // transformations of an object, which are added after the material
+        let ns = namespace(
+            "material M {}
+             scene A { output: Box().material(M).translate((1, 0, 0)).rotate((0, 1, 0)) }",
+        );
+        let scene = ns.scene("A").unwrap();
+        let code = scene.all_object()[0].get_normal_function();
+        // the rotation was added last, so it is the first one applied to the ray
+        let rotate = code.find("jacobian_rotate").unwrap();
+        let translate = code.find("jacobian_translate").unwrap();
+        assert!(rotate < translate, "{code}");
+    }
+
+    #[test]
+    fn normals_of_glsl_shapes_are_estimated() {
+        let ns = namespace(
+            "material M {}
+             shape G(ray p) glsl { return length(p) - 1.0; }
+             scene A { output: union(G(), Box()).material(M) }",
+        );
+        let scene = ns.scene("A").unwrap();
+        let code = scene.all_object()[0].get_normal_function();
+        assert!(code.contains("NORMAL_CALCULATION_VECTOR"), "{code}");
     }
 }

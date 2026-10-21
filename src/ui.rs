@@ -1,9 +1,14 @@
 mod camera;
+mod fps;
 pub(crate) use camera::Camera;
 mod settings;
 
 use super::fragment_shader_builder::FragmentBuilder;
-use std::{collections::HashMap, path::PathBuf, time::Instant};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use glium::{
     Surface, VertexBuffer,
@@ -22,6 +27,7 @@ use crate::{
     graphical_types::Vertex,
     ui::{
         camera::MovementDirection,
+        fps::{Benchmark, FpsCounter},
         settings::{Setting, WithSettings, settings_for},
     },
 };
@@ -48,18 +54,25 @@ pub(crate) struct Application {
     last_frame: Instant,
     /// Where to save the first frame, if requested; cleared once saved
     screenshot: Option<PathBuf>,
+    fps: FpsCounter,
+    /// Measures the frame times then exits, if requested
+    benchmark: Option<Benchmark>,
+    /// Name of the shader that is shown, for the benchmark report
+    shader_label: String,
 }
 
 impl Application {
     /// Creates the window, compiles the shaders of the `fragment_builder` and sets up imgui.
     /// The app starts on the shader called `shader` (an error lists the available ones if it doesn't exist),
     /// with the given `camera`. If `screenshot` is set, the first frame is saved there and the app exits.
+    /// If `benchmark` is set (in seconds), the frame rate is measured for that long, printed, and the app exits.
     pub fn build(
         event_loop: &EventLoop<()>,
-        fragment_builder: impl FragmentBuilder,
+        fragment_builder: &dyn FragmentBuilder,
         camera: camera::Camera,
         screenshot: Option<PathBuf>,
         shader: &str,
+        benchmark: Option<f32>,
     ) -> Result<Application> {
         //let (window, display) =
         //    glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
@@ -112,10 +125,23 @@ impl Application {
             start_time: Instant::now(),
             last_frame: Instant::now(),
             screenshot,
+            fps: FpsCounter::new(),
+            benchmark: benchmark.map(|seconds| {
+                Benchmark::new(Duration::from_secs(2), Duration::from_secs_f32(seconds))
+            }),
+            shader_label: shader.to_string(),
         })
     }
 
+    /// Whether the camera follows the mouse and the keys. Not during a benchmark, which needs the same view all along.
+    fn camera_is_controlled(&self) -> bool {
+        self.benchmark.is_none()
+    }
+
     fn handle_input(&mut self, key_event: KeyEvent) {
+        if !self.camera_is_controlled() {
+            return;
+        }
         let code = match key_event.physical_key {
             Code(code) => code,
             _ => return,
@@ -151,7 +177,7 @@ impl Application {
 
     fn init_shaders(
         display: &glium::backend::glutin::Display<WindowSurface>,
-        fragment_builder: impl FragmentBuilder,
+        fragment_builder: &dyn FragmentBuilder,
     ) -> anyhow::Result<Vec<(&'static str, glium::Program, Vec<Setting>)>> {
         // Start by loading the shaders' code
         let vertex_shader_src = include_str!("../shaders/vertex.glsl");
@@ -191,8 +217,30 @@ impl Application {
         // Time since the previous frame, so movement speed doesn't depend on the frame rate
         let now = Instant::now();
         // Clamped so a long stall (e.g. a shader recompile) doesn't teleport the camera
-        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        let frame_time = now.duration_since(self.last_frame);
+        let dt = frame_time.as_secs_f32().min(0.1);
         self.last_frame = now;
+
+        if let Some(fps) = self.fps.tick() {
+            self.window
+                .set_title(&format!("marcher - {fps:.0} fps ({:.2} ms)", 1000.0 / fps));
+        }
+        if let Some(result) = self
+            .benchmark
+            .as_mut()
+            .and_then(|benchmark| benchmark.frame(frame_time))
+        {
+            println!(
+                "{}: {:.1} fps on average ({:.3} ms/frame, 99% of the frames under {:.3} ms, worst {:.3} ms, {} frames)",
+                self.shader_label,
+                result.average_fps,
+                result.average_ms,
+                result.p99_ms,
+                result.worst_ms,
+                result.frames
+            );
+            event_loop.exit();
+        }
 
         // Let's start with input handling
 
@@ -246,6 +294,7 @@ impl Application {
                 .expect("imgui frame preparation");
             let ui = self.imgui.frame();
             ui.window("Renderer").always_auto_resize(true).build(|| {
+                ui.text(format!("{:.0} fps", self.fps.fps()));
                 let names: Vec<_> = self.shaders.iter().map(|(name, ..)| *name).collect();
                 ui.combo_simple_string("Fragment shader", &mut self.current_shader, &names);
                 ui.separator();
@@ -324,7 +373,7 @@ impl ApplicationHandler for Application {
         event: glium::winit::event::DeviceEvent,
     ) {
         match event {
-            DeviceEvent::MouseMotion { delta } if !self.show_ui => {
+            DeviceEvent::MouseMotion { delta } if !self.show_ui && self.camera_is_controlled() => {
                 let (d_x, d_y) = delta;
                 self.camera.mouse_moved(d_x as f32, d_y as f32);
             }
@@ -364,7 +413,9 @@ impl ApplicationHandler for Application {
                 KeyEvent { repeat: false, .. } => self.handle_input(event),
                 _ => (), // Ignore OS-level repetition for held keys
             },
-            WindowEvent::CursorMoved { position, .. } if !self.show_ui => {
+            WindowEvent::CursorMoved { position, .. }
+                if !self.show_ui && self.camera_is_controlled() =>
+            {
                 let new_position: PhysicalPosition<f32> = PhysicalPosition {
                     x: position.x as f32,
                     y: position.y as f32,

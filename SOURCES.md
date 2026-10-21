@@ -38,3 +38,6 @@ https://iquilezles.org/articles/rmshadows/
 https://jcgt.org/published/0008/02/01/
 > for glsl_functions.rs
 https://docs.vulkan.org/glsl/latest/chapters/builtinfunctions.html
+> differentiate.rs
+https://en.wikipedia.org/wiki/Automatic_differentiation
+https://huggingface.co/blog/andmholm/what-is-automatic-differentiation
