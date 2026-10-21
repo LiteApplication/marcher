@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(objects.len(), 9);
         let code = objects[0].get_sdf_function();
         // the translation by (1, -0.5, 0), applied on the ray before the shape is evaluated
-        assert!(code.contains("ray = (ray - vec3(1.0, -0.5, 0));"), "{code}");
+        assert!(code.contains("ray = (ray - vec3(1.0, -0.5, 0.0));"), "{code}");
         let helpers: String = objects[0]
             .get_helper_functions()
             .into_iter()
@@ -756,7 +756,7 @@ mod tests {
             .map(|h| h.1)
             .collect();
         assert!(helpers.contains("float sdf_value_"), "{helpers}");
-        assert!(helpers.contains("ray = (ray + vec3(1, 0, 0))"), "{helpers}");
+        assert!(helpers.contains("ray = (ray + vec3(1.0, 0.0, 0.0))"), "{helpers}");
         // the ray given to the sphere is the ray of the shape
         assert!(helpers.contains("(ray * 2.0)"), "{helpers}");
     }
@@ -927,7 +927,7 @@ mod tests {
             "Sphere()",
             "Box().translate((1, 2, 3))",
             "Box().rotate((0.1, 0.2, 0.3)).scale(2)",
-            "Box().subtract(Sphere())",
+            "Sphere().subtract(Sphere().translate((1, 0, 0)))",
             "union(Box(), Sphere().translate((1, 0, 0)))",
             "Box().union_smooth(Sphere(), 0.3).rotate((0, 1, 0))",
         ] {

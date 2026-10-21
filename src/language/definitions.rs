@@ -401,15 +401,18 @@ impl Definition {
                     scope.insert(ray.name.clone(), Expr::Path(vec!["ray".to_string()]));
                 }
                 let output = evaluate_body(body, scope).remove(0);
-                let evaluable =
-                    Evaluable::<Vec3>::from_expr(&output, namespace).with_context(context)?;
+                // checks that the output is a valid vec3
+                Evaluable::<Vec3>::from_expr(&output, namespace).with_context(context)?;
                 // A sub-expression used several times (like `around_z` of `rotate`) is computed once,
                 // in a function of its own since a transformation is an expression
                 let expanded = expand_functions(&output, namespace, 0).with_context(context)?;
                 let body = optimize::optimized_body(&expanded, &[("ray", 3)])?;
                 let cost = cost::body_cost(&expanded, &[("ray", 3)]);
-                let transformation = if body.starts_with("return ") {
-                    RayTransformation::new(evaluable.to_glsl())
+                let transformation = if let Some(inline) = body
+                    .strip_prefix("return ")
+                    .and_then(|b| b.strip_suffix(';'))
+                {
+                    RayTransformation::new(inline.to_string())
                 } else {
                     let name = format!("transform_{}_{}", self.name, get_new_id());
                     let function = format!("vec3 {name}(vec3 ray) {{\n    {body}\n}}");
@@ -714,7 +717,7 @@ mod tests {
         let t = transformer
             .ray_transformation(&args, &Namespace::new())
             .unwrap();
-        assert_eq!(t.expression(), "(ray - vec3(1.0, -0.5, 0))");
+        assert_eq!(t.expression(), "(ray - vec3(1.0, -0.5, 0.0))");
         assert!(
             transformer
                 .ray_transformation(&[], &Namespace::new())

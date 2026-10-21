@@ -27,7 +27,15 @@ pub fn optimized_body(expr: &Expr, variables: &[(&str, usize)]) -> Result<String
 
 /// Folds the constants of `expr`, and moves the sub-expressions that appear several times into locals.
 pub fn hoist(expr: &Expr, variables: &[(&str, usize)]) -> Hoisted {
-    let folded = fold(expr);
+    let mut folded = fold(expr);
+    // removing a `* 1.0` can let a constant fold, and the other way around
+    loop {
+        let simplified = fold(&simplify(&folded, variables));
+        if simplified == folded {
+            break;
+        }
+        folded = simplified;
+    }
     let mut locals: Vec<(String, Expr)> = Vec::new();
     let mut root = folded;
     let mut sizes: Vec<(String, usize)> =
@@ -265,7 +273,6 @@ pub(crate) fn constant(e: &Expr) -> Option<Vec<f32>> {
             })
             .collect(),
 
-        // TODO : get rid of the * 1.0, + 0.0
         _ => None,
     }
 }
@@ -295,6 +302,71 @@ fn zip(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> Option<Vec<f32>> {
             .map(|i| f(a[i.min(a.len() - 1)], b[i.min(b.len() - 1)]))
             .collect(),
     )
+}
+
+/// Whether every variable of `e` has a known size, so that [`components`] can be trusted
+fn sized(e: &Expr, variables: &[(&str, usize)]) -> bool {
+    let mut used = Vec::new();
+    paths(e, &mut used);
+    used.iter().all(|u| variables.iter().any(|(n, _)| n == u))
+}
+
+/// Removes the operations that change nothing: `x + 0`, `x - 0`, `0 + x`, `x * 1`, `1 * x`, `x / 1`,
+/// and replaces `x * 0`, `0 * x`, `0 / x` by zero. Zero can be `-0.0` or a vector of zeros, one a vector of ones.
+/// An operation is only removed if the result keeps the number of components, which needs `variables` to know them.
+fn simplify(e: &Expr, variables: &[(&str, usize)]) -> Expr {
+    let sizes: Vec<(String, usize)> = variables.iter().map(|(n, s)| (n.to_string(), *s)).collect();
+    let all = |e: &Expr, value: f32| constant(e).is_some_and(|v| v.iter().all(|x| *x == value));
+    match e {
+        Expr::Tuple(items) => Expr::Tuple(items.iter().map(|i| simplify(i, variables)).collect()),
+        Expr::Call { path, args } => Expr::Call {
+            path: path.clone(),
+            args: args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name.clone(),
+                    value: simplify(&a.value, variables),
+                })
+                .collect(),
+        },
+        Expr::Swizzle { base, components } => Expr::Swizzle {
+            base: Box::new(simplify(base, variables)),
+            components: components.clone(),
+        },
+        Expr::Binary { op, lhs, rhs } => {
+            let (l, r) = (simplify(lhs, variables), simplify(rhs, variables));
+            let (wl, wr) = (components(&l, &sizes), components(&r, &sizes));
+            // keeps `kept` if it is at least as wide as the removed operand
+            let keep = |kept: &Expr, w_kept: usize, w_removed: usize| {
+                (w_kept >= w_removed).then(|| kept.clone())
+            };
+            let zero = |width: usize| {
+                if width == 1 {
+                    Expr::Float(0.0)
+                } else {
+                    Expr::Tuple(vec![Expr::Float(0.0); width])
+                }
+            };
+            let simplified = match op {
+                BinOp::Add if all(&r, 0.0) => keep(&l, wl, wr),
+                BinOp::Add if all(&l, 0.0) => keep(&r, wr, wl),
+                BinOp::Sub if all(&r, 0.0) => keep(&l, wl, wr),
+                BinOp::Mul if all(&r, 1.0) => keep(&l, wl, wr),
+                BinOp::Mul if all(&l, 1.0) => keep(&r, wr, wl),
+                BinOp::Div if all(&r, 1.0) => keep(&l, wl, wr),
+                BinOp::Mul if all(&r, 0.0) && sized(&l, variables) => Some(zero(wl.max(wr))),
+                BinOp::Mul if all(&l, 0.0) && sized(&r, variables) => Some(zero(wl.max(wr))),
+                BinOp::Div if all(&l, 0.0) && sized(&r, variables) => Some(zero(wl.max(wr))),
+                _ => None,
+            };
+            simplified.unwrap_or(Expr::Binary {
+                op: *op,
+                lhs: Box::new(l),
+                rhs: Box::new(r),
+            })
+        }
+        other => other.clone(),
+    }
 }
 
 /// Constant folding: computes the operations and swizzles whose operands are constants, and the calls to
