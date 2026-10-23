@@ -167,7 +167,8 @@ impl FragmentBuilder for TestFragmentBuilder {
                     self,
                     "../shaders/path_tracing.glsl",
                     collision_checks = self.scene.collision_checks(),
-                    normal_functions = self.scene.normal_functions()
+                    normal_functions = self.scene.normal_functions(),
+                    lights_definition = self.scene.lights_definition()
                 ),
             ),
         ]
