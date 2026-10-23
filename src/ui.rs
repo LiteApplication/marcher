@@ -40,6 +40,10 @@ pub(crate) struct Application {
     display: glium::backend::glutin::Display<WindowSurface>,
 
     shaders: Vec<(&'static str, glium::Program, Vec<Setting>)>,
+    /// The glsl of every shader, in the same order, to build the heatmap variants
+    sources: Vec<String>,
+    /// Set by the button of the menu, the heatmap is rendered after the next frame
+    heatmap_requested: bool,
     current_shader: usize,
     imgui: imgui::Context,
     platform: WinitPlatform,
@@ -91,8 +95,10 @@ impl Application {
 
         let vertex_buffer = Self::create_fragment_display(&display)
             .context("could not create the fragment display")?;
-        let shaders = Self::init_shaders(&display, fragment_builder)
-            .context("could not initialize the shaders")?;
+        let exported = fragment_builder.export_all();
+        let sources = exported.iter().map(|(_, src)| src.clone()).collect();
+        let shaders =
+            Self::init_shaders(&display, exported).context("could not initialize the shaders")?;
 
         let current_shader = shaders
             .iter()
@@ -114,6 +120,8 @@ impl Application {
             display,
             vertex_buffer,
             shaders,
+            sources,
+            heatmap_requested: false,
             current_shader,
             imgui,
             platform,
@@ -177,13 +185,12 @@ impl Application {
 
     fn init_shaders(
         display: &glium::backend::glutin::Display<WindowSurface>,
-        fragment_builder: &dyn FragmentBuilder,
+        exported: Vec<(&'static str, String)>,
     ) -> anyhow::Result<Vec<(&'static str, glium::Program, Vec<Setting>)>> {
         // Start by loading the shaders' code
         let vertex_shader_src = include_str!("../shaders/vertex.glsl");
 
-        fragment_builder
-            .export_all()
+        exported
             .into_iter()
             .map(|(name, fragment_src)| {
                 let program =
@@ -297,6 +304,9 @@ impl Application {
                 ui.text(format!("{:.0} fps", self.fps.fps()));
                 let names: Vec<_> = self.shaders.iter().map(|(name, ..)| *name).collect();
                 ui.combo_simple_string("Fragment shader", &mut self.current_shader, &names);
+                if ui.button("Save heatmap of the render time") {
+                    self.heatmap_requested = true;
+                }
                 ui.separator();
                 for setting in &mut self.shaders[self.current_shader].2 {
                     setting.draw(ui);
@@ -313,6 +323,13 @@ impl Application {
         }
 
         // The front buffer is not reliable right after the first swap, so copy the back buffer before presenting it
+        if std::mem::take(&mut self.heatmap_requested) {
+            match self.save_heatmap(screen_size) {
+                Ok(path) => println!("Heatmap saved to {}", path.display()),
+                Err(error) => eprintln!("Unable to save the heatmap: {error:#}"),
+            }
+        }
+
         let screenshot = match self.screenshot.take() {
             Some(path) => Some((path, self.capture(&frame, width, height)?)),
             None => None,
@@ -329,6 +346,79 @@ impl Application {
             event_loop.exit();
         }
         Ok(())
+    }
+
+    /// Renders the current shader again, with the time (in GPU clock cycles) that every pixel took
+    /// instead of its color, and saves it as `heatmap_<shader>.png`: black for the fastest pixels, then
+    /// blue, red, yellow and white for the slowest. Needs `GL_ARB_shader_clock`.
+    /// The scale stops at the 99.5th percentile, so that a few very slow pixels don't hide the rest.
+    fn save_heatmap(&self, screen_size: [f32; 2]) -> Result<PathBuf> {
+        let (name, _, settings) = &self.shaders[self.current_shader];
+        let source = timed_source(&self.sources[self.current_shader])?;
+        let program = glium::Program::from_source(
+            &self.display,
+            include_str!("../shaders/vertex.glsl"),
+            &source,
+            None,
+        )
+        .context("could not compile the timed shader (is GL_ARB_shader_clock supported?)")?;
+        let (width, height) = (screen_size[0] as u32, screen_size[1] as u32);
+        let texture = glium::Texture2d::empty_with_format(
+            &self.display,
+            glium::texture::UncompressedFloatFormat::F32F32F32F32,
+            glium::texture::MipmapsOption::NoMipmap,
+            width,
+            height,
+        )
+        .context("unable to create the heatmap texture")?;
+        let mut target = texture.as_surface();
+        target.clear_color(0.0, 0.0, 0.0, 1.0);
+        target
+            .draw(
+                &self.vertex_buffer,
+                glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList),
+                &program,
+                &WithSettings {
+                    base: uniform! {
+                        screen_size: screen_size,
+                        camera_position: self.camera.get_position(),
+                        camera_rotation_mat: self.camera.get_rotation_matrix(),
+                        seed_time: self.start_time.elapsed().as_millis() as u32
+                    },
+                    settings,
+                },
+                &Default::default(),
+            )
+            .context("unable to draw the timed frame")?;
+        let rows: Vec<Vec<(f32, f32, f32, f32)>> = texture
+            .main_level()
+            .first_layer()
+            .into_image(None)
+            .context("the heatmap texture has no image")?
+            .raw_read(&glium::Rect {
+                left: 0,
+                bottom: 0,
+                width,
+                height,
+            });
+        let mut times: Vec<f32> = rows.iter().flatten().map(|p| p.0.max(0.0)).collect();
+        times.sort_by(f32::total_cmp);
+        let min = times.first().copied().unwrap_or(0.0);
+        let max = times[(times.len() as f32 * 0.995) as usize].max(min + 1.0);
+        let mut image = image::RgbImage::new(width, height);
+        for (y, row) in rows.iter().enumerate() {
+            for (x, pixel) in row.iter().enumerate() {
+                let heat = ((pixel.0.max(0.0) - min) / (max - min)).clamp(0.0, 1.0);
+                // OpenGL's origin is the bottom-left corner
+                image.put_pixel(x as u32, height - 1 - y as u32, image::Rgb(heat_color(heat)));
+            }
+        }
+        let path = PathBuf::from(format!("heatmap_{name}.png"));
+        image
+            .save(&path)
+            .with_context(|| format!("unable to save the heatmap to {}", path.display()))?;
+        println!("Pixel times: fastest {min:.0}, slowest shown {max:.0} cycles");
+        Ok(path)
     }
 
     /// Copies what has been drawn on the frame so far
@@ -430,4 +520,53 @@ impl ApplicationHandler for Application {
             _ => (),
         }
     }
+}
+
+/// The shader with its `main` timed: the color becomes the number of GPU clock cycles `main` took,
+/// to be read back as a float
+fn timed_source(source: &str) -> Result<String> {
+    let version_end = source
+        .find('\n')
+        .filter(|_| source.starts_with("#version"))
+        .context("the shader has no #version line")?;
+    let (version, rest) = source.split_at(version_end);
+    anyhow::ensure!(rest.contains("void main()"), "the shader has no main");
+    Ok(format!(
+        "{version}\n#extension GL_ARB_shader_clock : require{}\n{TIMED_MAIN}",
+        rest.replacen("void main()", "void timed_main()", 1)
+    ))
+}
+
+/// The `main` of a timed shader, which runs the real one (renamed `timed_main`) between two clock reads
+const TIMED_MAIN: &str = "
+void main() {
+    uvec2 start = clock2x32ARB();
+    timed_main();
+
+    // The second read is in a branch that depends on the color, so that the compiler can't move it
+    // before the work. The condition is always true.
+    float work = color.r + color.g + color.b + color.a;
+    uvec2 end = start;
+    if (work > -1.0e30 || isnan(work)) {
+        end = clock2x32ARB();
+    }
+
+    // The counter wraps around, so the difference has to be read as signed
+    color = vec4(float(int(end.x - start.x)), 0.0, 0.0, 1.0);
+}
+";
+
+/// black, blue, red, yellow, white for 0 to 1
+fn heat_color(heat: f32) -> [u8; 3] {
+    const STOPS: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0],
+    ];
+    let scaled = heat * (STOPS.len() - 1) as f32;
+    let i = (scaled as usize).min(STOPS.len() - 2);
+    let t = scaled - i as f32;
+    std::array::from_fn(|c| ((STOPS[i][c] * (1.0 - t) + STOPS[i + 1][c] * t) * 255.0) as u8)
 }

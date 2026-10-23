@@ -25,6 +25,12 @@
 #define SHADOW_STEPS_SECONDARY 48
 #define LARGE_SHADOW_STEPS 256
 #define LARGE_SHADOW_STEPS_SECONDARY 96
+// A shadow ray goes at least this far at every step, plus a part of the distance it has already done. Without it a ray that
+// leaves a surface at a shallow angle (like the floor towards a lamp) crawls along it with tiny steps and runs out of steps
+#define SHADOW_MIN_STEP 0.01
+#define SHADOW_MIN_STEP_GROWTH 0.01
+// Most steps of the rays that come from a bounce or a refraction: they often skim a surface, and what they see matters less
+#define MAX_STEPS_SECONDARY 150
 // Most rays waiting to be traced, and most rays traced for a pixel. The stack's size must be known at compile time, so the matching uniforms are clamped to these.
 #define RAY_STACK_SIZE_CAP 8
 #define MAX_RAYS_CAP 40
@@ -258,13 +264,22 @@ vec3 evaluateBRDF(Material mat,vec3 N,vec3 V, vec3 lightDir,vec3 lightRadiance, 
 float softShadow(vec3 ro, vec3 rd, float maxT, int maxSteps) {{
     float lit = 1.0;
     float t = NUDGE_AFTER_BOUNCE;
+    float previousH = 1.0e20;
     for (int i = 0; i < maxSteps && t < maxT; i++) {{
         float h = sdf_scene(ro + rd * t);
         if (h <= SURF_DIST) {{
             return 0.0;
         }}
-        lit = min(lit, shadow_softness * h / t);
-        t += h;
+        // The closest point to the occluder is usually between two samples, and taking the sample as it is
+        // makes visible bands in the penumbra. The distance of the previous sample tells where it really was
+        float y = h * h / (2.0 * previousH);
+        if (y >= h) {{
+            y = 0.0;
+        }}
+        float closest = sqrt(h * h - y * y);
+        lit = min(lit, shadow_softness * closest / max(t - y, 1.0e-4));
+        previousH = h;
+        t += max(h, SHADOW_MIN_STEP + SHADOW_MIN_STEP_GROWTH * t);
     }}
     return clamp(lit, 0.0, 1.0);
 }}
@@ -279,7 +294,7 @@ float softShadowLarge(vec3 ro, vec3 rd, float maxT, float w, int maxSteps) {{
     for (int i = 0; i < maxSteps && t < maxT; i++) {{
         float h = sdf_scene(ro + rd * t);
         res = min(res, h / (w * t));
-        t += clamp(h, 0.005, 0.5);
+        t += clamp(h, SHADOW_MIN_STEP + SHADOW_MIN_STEP_GROWTH * t, 0.5);
         if (res < -1.0) {{
             break;
         }}
@@ -297,7 +312,7 @@ float shadowMaxDist(float distToLight, float lightRadius) {{
 
 // Same as above for softShadowLarge: the light's own sphere would give h / (w * t) < 1 past this distance
 float largeLightMaxDist(float distToLight, float lightRadius) {{
-    return distToLight * (distToLight - lightRadius) / (distToLight + lightRadius);
+    return 0.9 * distToLight * (distToLight - lightRadius) / (distToLight + lightRadius);
 }}
 
 // Direction pointing towards the sun
@@ -423,7 +438,8 @@ struct Ray {{
 // Marches until a surface is hit. Inside of a transparent material the SDF is negative, so we march on its opposite.
 bool marchRay(Ray ray, out CollisionInfo collision) {{
     float total_dist = 0.0;
-    for (int i = 0; i < max_steps; i++) {{
+    int steps = ray.depth > 0 ? min(max_steps, MAX_STEPS_SECONDARY) : max_steps;
+    for (int i = 0; i < steps; i++) {{
         vec3 p = ray.origin + ray.direction * total_dist;
         float dist = ray.inside ? -sdf_scene(p) : sdf_scene(p);
 

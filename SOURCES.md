@@ -48,3 +48,7 @@ https://arxiv.org/pdf/1804.06826
 https://forums.developer.nvidia.com/t/measurements-of-different-cuda-operator-throughputs/11155
 https://forums.developer.nvidia.com/t/fermi-and-kepler-gpu-special-function-units/28345
 https://forums.developer.nvidia.com/t/speed-comparison-of-division-compared-to-other-arithmetic-operations-perhaps-something-like-clock-cycles/168371
+> Per-pixel timing of the heatmap
+https://github.com/KhronosGroup/GLSL/blob/master/extensions/ext/GL_EXT_shader_realtime_clock.txt
+https://www.phoronix.com/news/ARB-Clock-Group-Vote-RadeonSI
+https://gitlab.freedesktop.org/mesa/piglit/-/merge_requests/685

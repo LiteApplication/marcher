@@ -19,9 +19,9 @@ material MatteRubber {
 material GrassFloor {
     albedo: (0.12, 0.25, 0.08),
     metallic: 0.0,
-    roughness: 0.6,
+    roughness: 1.0,
     ior: 1.45,
-    transmission: 0.15,
+    transmission: 0.0,
     emission: (0.0, 0.0, 0.0),
 }
 
