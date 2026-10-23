@@ -51,6 +51,17 @@ struct Args {
     /// Use `vblank_mode=0` to turn vsync off, or the frame rate will be capped by the screen
     #[arg(long, value_name = "SECONDS")]
     benchmark: Option<f32>,
+    /// Shader setting to apply, as NAME=VALUE (repeatable). Vectors and colors take 3 comma-separated
+    /// numbers, e.g. `--set max_steps=200 --set light_direction=0.5,0.75,-0.4`
+    #[arg(short = 's', long = "set", value_name = "NAME=VALUE", value_parser = parse_setting,
+          allow_negative_numbers = true)]
+    settings: Vec<(String, String)>,
+}
+
+fn parse_setting(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(name, value)| (name.trim().to_string(), value.to_string()))
+        .ok_or_else(|| format!("expected NAME=VALUE, got {s:?}"))
 }
 
 /// Loads the scene called `scene_name` from a scene `file` (resolving its imports), and returns it
@@ -104,6 +115,7 @@ fn main() -> Result<()> {
         args.screenshot,
         &args.shader,
         args.benchmark,
+        &args.settings,
     )
     .expect("could not initialise app");
     event_loop

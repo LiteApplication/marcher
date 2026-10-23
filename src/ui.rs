@@ -28,7 +28,7 @@ use crate::{
     ui::{
         camera::MovementDirection,
         fps::{Benchmark, FpsCounter},
-        settings::{Setting, WithSettings, settings_for},
+        settings::{Setting, WithSettings, apply_overrides, settings_for},
     },
 };
 
@@ -77,6 +77,7 @@ impl Application {
         screenshot: Option<PathBuf>,
         shader: &str,
         benchmark: Option<f32>,
+        setting_overrides: &[(String, String)],
     ) -> Result<Application> {
         //let (window, display) =
         //    glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
@@ -97,8 +98,12 @@ impl Application {
             .context("could not create the fragment display")?;
         let exported = fragment_builder.export_all();
         let sources = exported.iter().map(|(_, src)| src.clone()).collect();
-        let shaders =
+        let mut shaders =
             Self::init_shaders(&display, exported).context("could not initialize the shaders")?;
+        apply_overrides(
+            shaders.iter_mut().map(|(_, _, settings)| settings),
+            setting_overrides,
+        )?;
 
         let current_shader = shaders
             .iter()
@@ -410,7 +415,11 @@ impl Application {
             for (x, pixel) in row.iter().enumerate() {
                 let heat = ((pixel.0.max(0.0) - min) / (max - min)).clamp(0.0, 1.0);
                 // OpenGL's origin is the bottom-left corner
-                image.put_pixel(x as u32, height - 1 - y as u32, image::Rgb(heat_color(heat)));
+                image.put_pixel(
+                    x as u32,
+                    height - 1 - y as u32,
+                    image::Rgb(heat_color(heat)),
+                );
             }
         }
         let path = PathBuf::from(format!("heatmap_{name}.png"));

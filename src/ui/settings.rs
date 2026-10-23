@@ -1,3 +1,4 @@
+use anyhow::{Context, Result, bail};
 use glium::uniforms::{UniformValue, Uniforms};
 
 /// A tweakable shader uniform, shown as a slider in the UI.
@@ -25,13 +26,53 @@ pub enum Setting {
 }
 
 impl Setting {
-    fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Setting::Int { name, .. }
             | Setting::Float { name, .. }
             | Setting::Vec3 { name, .. }
             | Setting::Color { name, .. } => name,
         }
+    }
+
+    /// Sets the value from text: a number, or three numbers separated by commas for vectors and colors.
+    /// The value is clamped to the setting's range.
+    pub fn set_from_str(&mut self, text: &str) -> Result<()> {
+        fn vec3(text: &str) -> Result<[f32; 3]> {
+            let parts: Vec<f32> = text
+                .split(',')
+                .map(|p| {
+                    p.trim()
+                        .parse::<f32>()
+                        .with_context(|| format!("invalid number {p:?}"))
+                })
+                .collect::<Result<_>>()?;
+            match parts[..] {
+                [x, y, z] => Ok([x, y, z]),
+                _ => bail!("expected 3 comma-separated numbers, got {text:?}"),
+            }
+        }
+        match self {
+            Setting::Int { value, range, .. } => {
+                let v: i32 = text
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid integer {text:?}"))?;
+                *value = v.clamp(range.0, range.1);
+            }
+            Setting::Float { value, range, .. } => {
+                let v: f32 = text
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid number {text:?}"))?;
+                *value = v.clamp(range.0, range.1);
+            }
+            Setting::Vec3 { value, range, .. } => {
+                *value = vec3(text)?.map(|v| v.clamp(range.0, range.1));
+            }
+            Setting::Color { value, .. } => *value = vec3(text)?,
+        }
+        Ok(())
     }
 
     pub fn draw(&mut self, ui: &imgui::Ui) {
@@ -180,4 +221,36 @@ impl<U: Uniforms> Uniforms for WithSettings<'_, U> {
             f(setting.name(), setting.uniform());
         }
     }
+}
+
+/// Applies `NAME=VALUE` overrides to every shader that has a setting with that name.
+/// Fails if a name matches no setting of any shader, or a value is invalid.
+pub fn apply_overrides<'a>(
+    all_settings: impl Iterator<Item = &'a mut Vec<Setting>>,
+    overrides: &[(String, String)],
+) -> Result<()> {
+    let mut all: Vec<_> = all_settings.collect();
+    for (name, text) in overrides {
+        let mut found = false;
+        for setting in all
+            .iter_mut()
+            .flat_map(|s| s.iter_mut())
+            .filter(|s| s.name() == name)
+        {
+            setting
+                .set_from_str(text)
+                .with_context(|| format!("invalid value for setting {name}"))?;
+            found = true;
+        }
+        if !found {
+            let mut names: Vec<_> = all
+                .iter()
+                .flat_map(|s| s.iter().map(Setting::name))
+                .collect();
+            names.sort();
+            names.dedup();
+            bail!("unknown setting {name:?}, available: {names:?}");
+        }
+    }
+    Ok(())
 }
