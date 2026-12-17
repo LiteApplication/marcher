@@ -28,7 +28,20 @@ uniform float sun_intensity;
 // Scales the power of the emissive objects, the lights of the scene
 uniform float light_power;
 
+// Number of sub-pixel positions whose first hit is cached while the view doesn't change (see ui.rs, which
+// defines it when the shader can use the cache, and PRIMARY_PASS for the pass that fills the cache)
+#ifndef PRIMARY_LAYERS
+#define PRIMARY_LAYERS 0
+#endif
+
+#ifdef PRIMARY_PASS
+out uvec4 color;
+#else
 out vec4 color;
+#endif
+// Is the first hit of the rays read from primary_cache instead of being marched
+uniform int use_primary_cache;
+uniform usampler2D primary_cache;
 
 struct Material {{
     vec3  albedo;
@@ -303,8 +316,69 @@ vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
 #endif
 }}
 
-// taken straight from wikipedia
-vec3 raymarch(vec3 ro, vec3 rd) {{
+#if PRIMARY_LAYERS > 0
+// Low discrepancy sequence, so that few positions cover the pixel evenly
+float halton(int index, int base) {{
+    float f = 1.0;
+    float r = 0.0;
+    for (int i = index; i > 0; i /= base) {{
+        f /= float(base);
+        r += f * float(i % base);
+    }}
+    return r;
+}}
+
+// Offset in the pixel of the camera rays whose first hit is in the given layer of the cache
+vec2 primaryJitter(int layer) {{
+    return vec2(halton(layer + 1, 2), halton(layer + 1, 3)) - 0.5;
+}}
+
+// The first hit of a ray is stored as uvec4(position as floats, material << 22 | normal x << 11 | normal y)
+// with the normal in octahedral encoding. A material of 1023 is a ray that hit nothing.
+const uint PRIMARY_MISS = 1023u;
+
+vec2 octEncode(vec3 n) {{
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 e = n.xy;
+    if (n.z < 0.0) {{
+        e = (1.0 - abs(e.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }}
+    return e;
+}}
+
+vec3 octDecode(vec2 e) {{
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {{
+        n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }}
+    return normalize(n);
+}}
+
+uvec4 packPrimary(bool hit, CollisionInfo col) {{
+    if (!hit) {{
+        return uvec4(0u, 0u, 0u, PRIMARY_MISS << 22);
+    }}
+    uvec2 n = uvec2(clamp((octEncode(col.surfaceNormal) * 0.5 + 0.5) * 2047.0 + 0.5, 0.0, 2047.0));
+    return uvec4(floatBitsToUint(col.hitPoint), (col.materialId << 22) | (n.x << 11) | n.y);
+}}
+
+bool unpackPrimary(uvec4 data, vec3 rd, out CollisionInfo col) {{
+    uint material = data.w >> 22;
+    col.hit = material != PRIMARY_MISS;
+    col.materialId = material;
+    col.hitPoint = uintBitsToFloat(data.xyz);
+    vec2 n = vec2(uvec2((data.w >> 11) & 2047u, data.w & 2047u)) / 2047.0 * 2.0 - 1.0;
+    col.surfaceNormal = octDecode(n);
+    col.viewDir = -rd;
+    col.travelled = 0.0;
+    col.steps = 0;
+    return col.hit;
+}}
+#endif
+
+// taken straight from wikipedia.
+// When cachedFirst is set, first is the result of the first castRay (the one from the camera).
+vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first) {{
     vec3 throughput = vec3(1.0);
     vec3 radiance = vec3(0.0);
     // Is the ray travelling inside of a transparent material
@@ -315,7 +389,13 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
 
     for (int bounce = 0; bounce < max_reflection; bounce++) {{
         CollisionInfo col;
-        bool hit = castRay(ro, rd, inside, max_steps, col);
+        bool hit;
+        if (bounce == 0 && cachedFirst) {{
+            col = first;
+            hit = first.hit;
+        }} else {{
+            hit = castRay(ro, rd, inside, max_steps, col);
+        }}
 
         if (!hit) {{
             // The sun is sampled directly after a diffuse bounce, so it is only seen by the other rays
@@ -404,6 +484,17 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
     return radiance;
 }}
 
+#ifdef PRIMARY_PASS
+// Fills the cache: PRIMARY_LAYERS images of the view stacked vertically, each with its own sub-pixel offset
+void main() {{
+    int layer = int(gl_FragCoord.y / screen_size.y);
+    vec2 pixel = vec2(gl_FragCoord.x, gl_FragCoord.y - float(layer) * screen_size.y) + primaryJitter(layer);
+    vec3 rd = cameraRayDirection(pixel);
+    CollisionInfo col;
+    bool hit = castRay(camera_position, rd, false, max_steps, col);
+    color = packPrimary(hit, col);
+}}
+#else
 void main() {{
     uvec2 pixelCoord = uvec2(gl_FragCoord.xy);
     uint pixelIndex = pixelCoord.x + pixelCoord.y * uint(screen_size.x);
@@ -412,12 +503,26 @@ void main() {{
     vec3 total_radiance = vec3(0.0);
 
     for (int s = 0; s < num_rays; s++) {{
-        vec2 jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
-        //vec2 jitter = vec2(0);
+        vec2 jitter;
+        bool cached = false;
+        CollisionInfo first;
         vec3 ray_origin = camera_position;
+#if PRIMARY_LAYERS > 0
+        if (use_primary_cache != 0) {{
+            // One of the sub-pixel positions of the cache, picked at random
+            int layer = min(int(randomFloat() * float(PRIMARY_LAYERS)), PRIMARY_LAYERS - 1);
+            jitter = primaryJitter(layer);
+            vec3 ray_direction = cameraRayDirection(gl_FragCoord.xy + jitter);
+            uvec4 data = texelFetch(primary_cache, ivec2(gl_FragCoord.x, gl_FragCoord.y + float(layer) * screen_size.y), 0);
+            unpackPrimary(data, ray_direction, first);
+            total_radiance += raymarch(ray_origin, ray_direction, true, first);
+            continue;
+        }}
+#endif
+        jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
         vec3 ray_direction = cameraRayDirection(gl_FragCoord.xy + jitter);
 
-        total_radiance += raymarch(ray_origin, ray_direction);
+        total_radiance += raymarch(ray_origin, ray_direction, false, first);
     }}
 
     vec3 col = total_radiance / float(num_rays);
@@ -428,3 +533,4 @@ void main() {{
 
     color = vec4(col, 1.0);
 }}
+#endif

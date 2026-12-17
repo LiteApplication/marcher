@@ -224,12 +224,23 @@ pub struct WithSettings<'s, U> {
     pub settings: &'s [Setting],
     /// The precomputed SDF of the scene (the `sdf_grid` uniform), when there is one
     pub grid: Option<&'s crate::precompute::sdf_grid::SdfGrid>,
+    /// The first hit of the camera rays (the `primary_cache` uniform), when the shader can read it
+    pub primary: Option<&'s glium::texture::UnsignedTexture2d>,
 }
 
 impl<U: Uniforms> Uniforms for WithSettings<'_, U> {
     // this is for glium
     fn visit_values<'a, F: FnMut(&str, UniformValue<'a>)>(&'a self, mut f: F) {
         self.base.visit_values(&mut f);
+        f("use_primary_cache", UniformValue::SignedInt(self.primary.is_some() as i32));
+        if let Some(primary) = self.primary {
+            let sampler = glium::uniforms::SamplerBehavior {
+                minify_filter: glium::uniforms::MinifySamplerFilter::Nearest,
+                magnify_filter: glium::uniforms::MagnifySamplerFilter::Nearest,
+                ..Default::default()
+            };
+            f("primary_cache", UniformValue::UnsignedTexture2d(primary, Some(sampler)));
+        }
         for setting in self.settings {
             f(setting.name(), setting.uniform());
         }

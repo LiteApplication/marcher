@@ -36,6 +36,12 @@ use crate::{
 use anyhow::{Context, Result};
 use imgui_winit_support::{HiDpiMode, WinitPlatform};
 
+/// How many sub-pixel positions of the camera rays have their first hit cached, see `primary_cache`
+const PRIMARY_LAYERS: u32 = 8;
+/// The view must be the same for that many frames before the first hits are cached, filling the cache costs
+/// more than a frame
+const FRAMES_BEFORE_CACHING: u32 = 2;
+
 pub(crate) struct Application {
     window: Window,
     display: glium::backend::glutin::Display<WindowSurface>,
@@ -45,6 +51,16 @@ pub(crate) struct Application {
     sources: Vec<String>,
     /// The precomputed distance of the scene, read by the shaders far from the objects
     sdf_grid: Option<SdfGrid>,
+    /// For the shaders that can read the first hit of their camera rays from `primary_cache`, in the same order
+    /// as `shaders`: the program that fills it
+    primary_programs: Vec<Option<glium::Program>>,
+    /// The first hit of the camera rays for PRIMARY_LAYERS sub-pixel positions, stacked vertically
+    primary_cache: Option<glium::texture::UnsignedTexture2d>,
+    /// What the cache was made for (shader, camera position, rotation and screen size); `None` when it is empty
+    primary_view: Option<(usize, [f32; 3], [f32; 2], [f32; 2])>,
+    /// The view of the previous frame, and for how many frames it hasn't changed
+    last_view: Option<(usize, [f32; 3], [f32; 2], [f32; 2])>,
+    still_frames: u32,
     /// Set by the button of the menu, the heatmap is rendered after the next frame
     heatmap_requested: bool,
     current_shader: usize,
@@ -159,6 +175,8 @@ impl Application {
         }
         let exported = fragment_builder.export_all();
         let sources = exported.iter().map(|(_, src)| src.clone()).collect();
+        let (exported, primary_programs) = Self::init_primary_passes(&display, exported)
+            .context("could not compile the passes caching the first hits")?;
         let mut shaders =
             Self::init_shaders(&display, exported).context("could not initialize the shaders")?;
         apply_overrides(
@@ -188,6 +206,11 @@ impl Application {
             shaders,
             sources,
             sdf_grid,
+            primary_programs,
+            primary_cache: None,
+            primary_view: None,
+            last_view: None,
+            still_frames: 0,
             heatmap_requested: false,
             current_shader,
             imgui,
@@ -254,6 +277,33 @@ impl Application {
         let vertex_buffer = glium::VertexBuffer::new(display, &shape)
             .context("could not create the vertex buffer")?;
         Ok(vertex_buffer)
+    }
+
+    /// For the shaders that can cache the first hit of their camera rays (the ones that use PRIMARY_LAYERS),
+    /// defines it in their source and compiles the program that fills the cache (with PRIMARY_PASS).
+    fn init_primary_passes(
+        display: &glium::backend::glutin::Display<WindowSurface>,
+        exported: Vec<(&'static str, String)>,
+    ) -> anyhow::Result<(Vec<(&'static str, String)>, Vec<Option<glium::Program>>)> {
+        let vertex_shader_src = include_str!("../shaders/vertex.glsl");
+        let define = |source: &str, defines: &str| source.replacen("#version 460", &format!("#version 460\n{defines}"), 1);
+        let mut programs = Vec::new();
+        let mut sources = Vec::new();
+        for (name, source) in exported {
+            if source.contains("PRIMARY_PASS") {
+                let layers = format!("#define PRIMARY_LAYERS {PRIMARY_LAYERS}\n");
+                let pass = define(&source, &format!("{layers}#define PRIMARY_PASS\n"));
+                programs.push(Some(
+                    glium::Program::from_source(display, vertex_shader_src, &pass, None)
+                        .with_context(|| format!("could not compile the {name} primary pass"))?,
+                ));
+                sources.push((name, define(&source, &layers)));
+            } else {
+                programs.push(None);
+                sources.push((name, source));
+            }
+        }
+        Ok((sources, programs))
     }
 
     fn init_shaders(
@@ -392,6 +442,69 @@ impl Application {
             }
         }
 
+        // The first hits of the camera rays only change with the view, so they are kept while it doesn't
+        let view = (
+            self.current_shader,
+            self.camera.get_position(),
+            self.camera.get_rotation(),
+            screen_size,
+        );
+        if self.last_view == Some(view) {
+            self.still_frames = self.still_frames.saturating_add(1);
+        } else {
+            self.last_view = Some(view);
+            self.still_frames = 0;
+        }
+        if let Some(pass) = &self.primary_programs[self.current_shader]
+            && self.primary_view != Some(view)
+            && self.still_frames >= FRAMES_BEFORE_CACHING
+        {
+            let settings = &self.shaders[self.current_shader].2;
+            let size = (width, height * PRIMARY_LAYERS);
+            if self.primary_cache.as_ref().is_none_or(|t| t.dimensions() != size) {
+                self.primary_cache = glium::texture::UnsignedTexture2d::empty_with_format(
+                    &self.display,
+                    glium::texture::UncompressedUintFormat::U32U32U32U32,
+                    glium::texture::MipmapsOption::NoMipmap,
+                    size.0,
+                    size.1,
+                )
+                .inspect_err(|error| eprintln!("Unable to create the cache of the first hits: {error}"))
+                .ok();
+            }
+            if let Some(cache) = &self.primary_cache {
+                let result = cache.as_surface().draw(
+                    &self.vertex_buffer,
+                    glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList),
+                    pass,
+                    &WithSettings {
+                        base: uniform! {
+                            screen_size: screen_size,
+                            camera_position: self.camera.get_position(),
+                            camera_rotation_mat: self.camera.get_rotation_matrix(),
+                            seed_time: 0u32
+                        },
+                        settings,
+                        grid: self.sdf_grid.as_ref(),
+                        primary: None,
+                    },
+                    &Default::default(),
+                );
+                match result {
+                    Ok(()) => self.primary_view = Some(view),
+                    Err(error) => {
+                        eprintln!("Unable to cache the first hits: {error}");
+                        self.primary_cache = None;
+                    }
+                }
+            }
+        }
+        let cache = if self.primary_view == Some(view) {
+            self.primary_cache.as_ref()
+        } else {
+            None
+        };
+
         let (_, program, settings) = &self.shaders[self.current_shader];
         // SAFETY : i don't care if it wraps around.
         // Frames drawn within the same millisecond must not get the same noise, so the frame count is mixed in
@@ -410,6 +523,7 @@ impl Application {
             },
             settings,
             grid: self.sdf_grid.as_ref(),
+            primary: cache,
         };
         let primitives = glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList);
         if let (true, Some(accum)) = (accumulating, &self.accum) {
@@ -486,6 +600,10 @@ impl Application {
         }
 
         self.settings_changed |= settings_changed;
+        if settings_changed {
+            // The first hits depend on the settings (max_steps...)
+            self.primary_view = None;
+        }
 
         // With `--average`, the screenshot waits for the requested number of frames
         let averaging = accumulating && self.accum_count < self.average.unwrap_or(1);
@@ -546,6 +664,7 @@ impl Application {
                     },
                     settings,
                     grid: self.sdf_grid.as_ref(),
+                    primary: None,
                 },
                 &Default::default(),
             )
