@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::{
     fragment_shader_builder::materials::MaterialList,
     language::values::{Evaluable, Vec3},
-    precompute::{bounds::Aabb, cost},
+    precompute::{bounds::Aabb, cost, sdf_grid::GridInfo},
 };
 
 #[derive(Debug)]
@@ -14,6 +14,10 @@ pub struct Scene {
     lights: Vec<Light>,
     /// The bounding box of the objects that have one, by function name, see [`set_object_bounds`](Self::set_object_bounds)
     object_bounds: HashMap<String, Aabb>,
+    /// The box of every object (in the order of the scene) as found by the compute shader, for the SDF grid
+    all_bounds: Vec<Option<Aabb>>,
+    /// Where the precomputed SDF grid is, when there is one, see [`set_sdf_grid`](Self::set_sdf_grid)
+    sdf_grid: Option<GridInfo>,
 }
 
 impl Scene {
@@ -23,6 +27,8 @@ impl Scene {
             scene_objects: Vec::new(),
             lights: Vec::new(),
             object_bounds: HashMap::new(),
+            all_bounds: Vec::new(),
+            sdf_grid: None,
         }
     }
 
@@ -31,6 +37,7 @@ impl Scene {
     /// expensive enough to be worth it (see [`cost::bounding_box_pays_off`]), are skipped by the
     /// SDF when the ray is far from their box, see [`bounded_functions`](Self::bounded_functions).
     pub fn set_object_bounds(&mut self, bounds: Vec<Option<Aabb>>) {
+        self.all_bounds = bounds.clone();
         self.object_bounds = self
             .scene_objects
             .iter()
@@ -38,6 +45,33 @@ impl Scene {
             .filter(|(object, _)| !object.is_simple() && cost::bounding_box_pays_off(object.get_cost()))
             .filter_map(|(object, bound)| Some((object.get_function_name(), bound?)))
             .collect();
+    }
+
+    /// Where the SDF grid of [`sdf_grid_shader`](super::TestFragmentBuilder) should be: around the objects whose
+    /// bounding box is known (see [`set_object_bounds`](Self::set_object_bounds))
+    pub fn sdf_grid_domain(&self) -> Option<GridInfo> {
+        GridInfo::around(&self.all_bounds)
+    }
+
+    /// Tells where the computed SDF grid is (`None` to not use one), for [`get_global_sdf`](Self::get_global_sdf)'s
+    /// `bounded` variant to read it
+    pub fn set_sdf_grid(&mut self, grid: Option<GridInfo>) {
+        self.sdf_grid = grid;
+    }
+
+    /// The glsl that reads the SDF grid, see [`GridInfo::glsl`]
+    pub fn sdf_grid_definition(&self) -> String {
+        GridInfo::glsl(self.sdf_grid.as_ref())
+    }
+
+    /// The glsl expression of the exact distance to the closest object, with no shortcut: the grid has to be
+    /// continuous (a lower bound that jumps to the real distance when close would not interpolate well).
+    pub fn exact_sdf(&self) -> String {
+        self.scene_objects
+            .iter()
+            .map(|o| o.get_sdf())
+            .reduce(|a, b| format!("min({a},{b})"))
+            .unwrap_or("1.0e30".to_string())
     }
 
     /// The glsl expression of the distance to an object for the SDF of the scene: through its bounding

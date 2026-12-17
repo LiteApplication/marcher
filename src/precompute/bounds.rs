@@ -35,6 +35,11 @@ impl Aabb {
         (vec3(self.min), vec3(self.max))
     }
 
+    /// Whether every side of the box is finite
+    pub fn is_finite(&self) -> bool {
+        (0..3).all(|i| self.min[i].is_finite() && self.max[i].is_finite())
+    }
+
     /// Whether at least one side of the box is not infinite
     pub fn is_bounded(&self) -> bool {
         (0..3).any(|i| self.min[i].is_finite() || self.max[i].is_finite())

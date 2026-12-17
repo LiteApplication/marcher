@@ -4,7 +4,10 @@ use anyhow::Context;
 
 use crate::{
     fragment_shader_builder::{materials::MaterialList, scene::Scene},
-    precompute::bounds::{Aabb, CELLS},
+    precompute::{
+        bounds::{Aabb, CELLS},
+        sdf_grid::GridInfo,
+    },
 };
 
 pub mod materials;
@@ -24,6 +27,16 @@ pub trait FragmentBuilder {
     /// Gives the bounding box of each object found by the [`bounds_shader`](Self::bounds_shader), which
     /// the next [`export_all`](Self::export_all) uses to skip objects that are far from the ray.
     fn set_object_bounds(&mut self, _bounds: Vec<Option<Aabb>>) {}
+
+    /// The compute shader that samples the distance of the whole scene on a grid (see `precompute::sdf_grid`),
+    /// once the bounding boxes are known. Its result goes to [`set_sdf_grid`](Self::set_sdf_grid).
+    fn sdf_grid_shader(&self) -> Option<SdfGridShader> {
+        None
+    }
+
+    /// Tells where the grid made by the [`sdf_grid_shader`](Self::sdf_grid_shader) is (`None` when there is none),
+    /// so that the next [`export_all`](Self::export_all) reads it. The shaders then need it as the `sdf_grid` uniform.
+    fn set_sdf_grid(&mut self, _grid: Option<GridInfo>) {}
 
     /// Every selectable fragment shader, as (name, source)
     fn export_all(&self) -> Vec<(&'static str, String)> {
@@ -52,6 +65,12 @@ pub struct BoundsShader {
     pub source: String,
     /// The number of objects it looks for, which is the number of boxes it gives
     pub object_count: usize,
+}
+
+/// The compute shader that samples the scene, see [`FragmentBuilder::sdf_grid_shader`]
+pub struct SdfGridShader {
+    pub source: String,
+    pub info: GridInfo,
 }
 
 /// A fragment shader that was generated before (see `--fragment-shader-output`), used as it is:
@@ -155,7 +174,8 @@ impl TestFragmentBuilder {
             scene_bounded_sdf = self.scene.get_global_sdf(true),
             object_collision_id_definition = self.scene.define_collision_ids(&self.materials),
             collision_checks = self.scene.collision_checks(),
-            normal_functions = self.scene.normal_functions()
+            normal_functions = self.scene.normal_functions(),
+            sdf_grid_definition = self.scene.sdf_grid_definition()
         )
     }
 }
@@ -187,6 +207,22 @@ impl FragmentBuilder for TestFragmentBuilder {
 
     fn set_object_bounds(&mut self, bounds: Vec<Option<Aabb>>) {
         self.scene.set_object_bounds(bounds);
+    }
+
+    fn sdf_grid_shader(&self) -> Option<SdfGridShader> {
+        let info = self.scene.sdf_grid_domain()?;
+        Some(SdfGridShader {
+            source: format!(
+                include_str!("../shaders/sdf_grid.glsl"),
+                object_sdf_definitions = self.object_functions_def(),
+                scene_exact_sdf = self.scene.exact_sdf()
+            ),
+            info,
+        })
+    }
+
+    fn set_sdf_grid(&mut self, grid: Option<GridInfo>) {
+        self.scene.set_sdf_grid(grid);
     }
 
     fn export(&self) -> String {

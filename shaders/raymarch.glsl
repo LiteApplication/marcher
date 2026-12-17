@@ -90,10 +90,18 @@ float sdf_scene(vec3 ray) {{
     return {scene_unified_sdf};
 }}
 
+// The scene sampled on a grid before the first frame (see precompute/sdf_grid.rs), when there is one
+{sdf_grid_definition}
+
 // Same as sdf_scene, but far from the bounding box of an object (see Scene::bounded_functions) the distance
 // to the box is given instead of the one of the object. It is only a lower bound, so it is good to march
 // with but not to measure how close a ray passes to something, like the soft shadows do.
 float sdf_scene_bounded(vec3 ray) {{
+    // Far from everything the precomputed grid gives a lower bound without evaluating any object
+    float grid = sdfGridBound(ray);
+    if (grid > SDF_GRID_USE_ABOVE) {{
+        return grid;
+    }}
     return {scene_bounded_sdf};
 }}
 

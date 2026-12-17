@@ -222,6 +222,8 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
 pub struct WithSettings<'s, U> {
     pub base: U,
     pub settings: &'s [Setting],
+    /// The precomputed SDF of the scene (the `sdf_grid` uniform), when there is one
+    pub grid: Option<&'s glium::texture::Texture3d>,
 }
 
 impl<U: Uniforms> Uniforms for WithSettings<'_, U> {
@@ -230,6 +232,20 @@ impl<U: Uniforms> Uniforms for WithSettings<'_, U> {
         self.base.visit_values(&mut f);
         for setting in self.settings {
             f(setting.name(), setting.uniform());
+        }
+        if let Some(grid) = self.grid {
+            // Linear, so that the values between the texels are interpolated
+            let sampler = glium::uniforms::SamplerBehavior {
+                minify_filter: glium::uniforms::MinifySamplerFilter::Linear,
+                magnify_filter: glium::uniforms::MagnifySamplerFilter::Linear,
+                wrap_function: (
+                    glium::uniforms::SamplerWrapFunction::Clamp,
+                    glium::uniforms::SamplerWrapFunction::Clamp,
+                    glium::uniforms::SamplerWrapFunction::Clamp,
+                ),
+                ..Default::default()
+            };
+            f("sdf_grid", UniformValue::Texture3d(grid, Some(sampler)));
         }
     }
 }

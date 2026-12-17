@@ -25,7 +25,7 @@ use glium::{
 
 use crate::{
     graphical_types::Vertex,
-    precompute::bounds::compute_bounds,
+    precompute::{bounds::compute_bounds, sdf_grid::{SdfGrid, compute_sdf_grid}},
     ui::{
         camera::MovementDirection,
         fps::{Benchmark, FpsCounter},
@@ -43,6 +43,8 @@ pub(crate) struct Application {
     shaders: Vec<(&'static str, glium::Program, Vec<Setting>)>,
     /// The glsl of every shader, in the same order, to build the heatmap variants
     sources: Vec<String>,
+    /// The precomputed distance of the scene, read by the shaders far from the objects
+    sdf_grid: Option<SdfGrid>,
     /// Set by the button of the menu, the heatmap is rendered after the next frame
     heatmap_requested: bool,
     current_shader: usize,
@@ -130,6 +132,27 @@ impl Application {
                 ),
             }
         }
+        // Then the distance of the whole scene on a grid, which the shaders read far from the objects
+        let mut sdf_grid = None;
+        if let Some(grid_shader) = fragment_builder.sdf_grid_shader() {
+            let start = Instant::now();
+            match compute_sdf_grid(&display, &grid_shader.source, grid_shader.info) {
+                Ok(grid) => {
+                    println!(
+                        "Computed the SDF grid ({}x{}x{} cells) in {:.1} ms",
+                        grid.info.dims[0],
+                        grid.info.dims[1],
+                        grid.info.dims[2],
+                        start.elapsed().as_secs_f32() * 1000.0
+                    );
+                    fragment_builder.set_sdf_grid(Some(grid.info));
+                    sdf_grid = Some(grid);
+                }
+                Err(error) => {
+                    eprintln!("Unable to compute the SDF grid, rendering without it: {error:#}")
+                }
+            }
+        }
         // Written before the shaders are compiled, so that it is there when they don't compile
         if let Some(destination) = fragment_shader_output {
             fragment_builder.debug_print(destination, shader)?;
@@ -164,6 +187,7 @@ impl Application {
             vertex_buffer,
             shaders,
             sources,
+            sdf_grid,
             heatmap_requested: false,
             current_shader,
             imgui,
@@ -385,6 +409,7 @@ impl Application {
             seed_time: seed_time
             },
             settings,
+            grid: self.sdf_grid.as_ref().map(|g| &g.texture),
         };
         let primitives = glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList);
         if let (true, Some(accum)) = (accumulating, &self.accum) {
@@ -520,6 +545,7 @@ impl Application {
                         seed_time: self.start_time.elapsed().as_millis() as u32
                     },
                     settings,
+                    grid: self.sdf_grid.as_ref().map(|g| &g.texture),
                 },
                 &Default::default(),
             )
