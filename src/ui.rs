@@ -409,7 +409,7 @@ impl Application {
             seed_time: seed_time
             },
             settings,
-            grid: self.sdf_grid.as_ref().map(|g| &g.texture),
+            grid: self.sdf_grid.as_ref(),
         };
         let primitives = glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList);
         if let (true, Some(accum)) = (accumulating, &self.accum) {
@@ -545,7 +545,7 @@ impl Application {
                         seed_time: self.start_time.elapsed().as_millis() as u32
                     },
                     settings,
-                    grid: self.sdf_grid.as_ref().map(|g| &g.texture),
+                    grid: self.sdf_grid.as_ref(),
                 },
                 &Default::default(),
             )

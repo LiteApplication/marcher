@@ -1,19 +1,23 @@
-//! Samples the distance function of the whole scene on a grid, on the GPU, with a compute shader
-//! (`shaders/sdf_grid.glsl`), and keeps it in a 3D texture. Far from the objects the ray marching reads the
-//! texture instead of evaluating every object, see `GridInfo::glsl`.
+//! Samples the distance function of the scene on a grid, on the GPU, with a compute shader
+//! (`shaders/sdf_grid.glsl`). For each cell it keeps the distance to the closest object, and the objects that
+//! can be the closest inside of the cell, so the ray marching only evaluates those, see
+//! `shaders/sdf_grid_lookup.glsl`.
 
 use anyhow::{Context, Result, bail};
 use glium::{
     glutin::surface::WindowSurface,
     program::ComputeShader,
-    texture::{MipmapsOption, Texture3d, UncompressedFloatFormat},
+    texture::{
+        MipmapsOption, Texture3d, UncompressedFloatFormat, UncompressedUintFormat,
+        UnsignedTexture3d,
+    },
     uniforms::{ImageUnitAccess, ImageUnitFormat},
 };
 
 use crate::precompute::bounds::Aabb;
 
 /// Number of cells along the longest axis of the grid
-const LONG_AXIS_CELLS: u32 = 128;
+const LONG_AXIS_CELLS: u32 = 384;
 /// The grid is a bit bigger than the objects, as a fraction of its longest side, on every side
 const PADDING: f32 = 0.05;
 /// Size of a work group along each axis
@@ -32,6 +36,9 @@ pub struct GridInfo {
     pub dims: [u32; 3],
     /// Every object is inside of the grid, so the distance outside of it is at least the one to the grid
     pub outside_is_empty: bool,
+    /// Size in 32 bit words of the mask of the objects that can be the closest in each cell, one bit per
+    /// object: 1 or 4, or 0 when there are too many objects (more than 128) for it
+    pub mask_components: u32,
 }
 
 impl GridInfo {
@@ -61,6 +68,12 @@ impl GridInfo {
             cell,
             dims,
             outside_is_empty: finite.len() == boxes.len(),
+            mask_components: match boxes.len() {
+                0 => 0,
+                1..=32 => 1,
+                33..=128 => 4,
+                _ => 0,
+            },
         })
     }
 
@@ -69,48 +82,43 @@ impl GridInfo {
         std::array::from_fn(|a| self.lo[a] + self.dims[a] as f32 * self.cell)
     }
 
-    /// The glsl that gives `sdfGridBound(p)`, a lower bound of the distance to the scene (that can be
-    /// negative or zero when the grid does not tell more than that), to go where `sdf_grid_definition` is
-    /// in `shaders/raymarch.glsl`. Without a grid it is always 0 and the compiler removes it.
+    /// The glsl that reads the grid (`shaders/sdf_grid_lookup.glsl`), to go where `sdf_grid_definition` is in
+    /// `shaders/raymarch.glsl`. Without a grid it is a version that evaluates everything.
     pub fn glsl(grid: Option<&Self>) -> String {
-        let Some(grid) = grid else {
-            return "const float SDF_GRID_USE_ABOVE = 0.0;\nfloat sdfGridBound(vec3 p) { return 0.0; }".to_string();
-        };
         let vec3 = |v: [f32; 3]| format!("vec3({:?}, {:?}, {:?})", v[0], v[1], v[2]);
-        // The texture is interpolated linearly between the centers of its texels. The distance is 1-Lipschitz, so
-        // the interpolation is at most 0.87 cells away from it: a full cell is removed to stay under the real
-        // distance (also with the imprecise weights of the hardware).
-        // Under SDF_GRID_USE_ABOVE the objects are evaluated, so that the ray gets to the surface at its pace.
+        let default = Self {
+            lo: [0.0; 3],
+            cell: 1.0,
+            dims: [1; 3],
+            outside_is_empty: false,
+            mask_components: 0,
+        };
+        let present = grid.is_some();
+        let grid = grid.unwrap_or(&default);
         format!(
-            "uniform sampler3D sdf_grid;
-const vec3 SDF_GRID_LO = {lo};
-const vec3 SDF_GRID_HI = {hi};
-const float SDF_GRID_CELL = {cell:?};
-const float SDF_GRID_USE_ABOVE = {use_above:?};
-
-float sdfGridBound(vec3 p) {{
-    vec3 q = (p - SDF_GRID_LO) / (SDF_GRID_HI - SDF_GRID_LO);
-    if (any(lessThan(q, vec3(0.0))) || any(greaterThan(q, vec3(1.0)))) {{
-        return {outside};
-    }}
-    return textureLod(sdf_grid, q, 0.0).r - SDF_GRID_CELL;
-}}",
+            include_str!("../../shaders/sdf_grid_lookup.glsl"),
+            grid_present = present as u32,
+            mask_words = grid.mask_components,
             lo = vec3(grid.lo),
             hi = vec3(grid.hi()),
-            cell = grid.cell,
-            use_above = 0.5 * grid.cell,
-            outside = if grid.outside_is_empty {
-                "boxDistance(p, SDF_GRID_LO, SDF_GRID_HI)"
-            } else {
-                "0.0"
-            },
+            cell = format!("{:?}", grid.cell),
+            dims = format!(
+                "ivec3({}, {}, {})",
+                grid.dims[0], grid.dims[1], grid.dims[2]
+            ),
+            // Within this distance of the surfaces the grid is not used
+            use_above = format!("{:?}", 0.5 * grid.cell),
+            outside_is_empty = grid.outside_is_empty as u32,
         )
     }
 }
 
 /// The distance of the scene on the grid, on the GPU
 pub struct SdfGrid {
+    /// The distance from the center of each cell to the closest object
     pub texture: Texture3d,
+    /// The mask of the objects that can be the closest in every cell, when `info.mask_components` is not 0
+    pub cells: Option<UnsignedTexture3d>,
     pub info: GridInfo,
 }
 
@@ -136,15 +144,44 @@ pub fn compute_sdf_grid(
         depth,
     )
     .context("could not create the SDF grid texture")?;
+    let cells = match info.mask_components {
+        0 => None,
+        n => Some(
+            UnsignedTexture3d::empty_with_format(
+                display,
+                if n == 1 {
+                    UncompressedUintFormat::U32
+                } else {
+                    UncompressedUintFormat::U32U32U32U32
+                },
+                MipmapsOption::NoMipmap,
+                width,
+                height,
+                depth,
+            )
+            .context("could not create the candidates texture")?,
+        ),
+    };
+    let Some(cells_texture) = &cells else {
+        bail!("too many objects for the SDF grid");
+    };
+    let mask_format = if info.mask_components == 1 {
+        ImageUnitFormat::R32UI
+    } else {
+        ImageUnitFormat::RGBA32UI
+    };
 
     for z_offset in (0..depth).step_by(SLAB as usize) {
-        let image = texture
-            .image_unit(ImageUnitFormat::R32F)
-            .context("the SDF grid texture cannot be written by a shader")?
-            .set_access(ImageUnitAccess::Write);
         program.execute(
             uniform! {
-                sdf_out: image,
+                sdf_out: texture
+                    .image_unit(ImageUnitFormat::R32F)
+                    .context("the SDF grid texture cannot be written by a shader")?
+                    .set_access(ImageUnitAccess::Write),
+                cells_out: cells_texture
+                    .image_unit(mask_format)
+                    .context("the candidates texture cannot be written by a shader")?
+                    .set_access(ImageUnitAccess::Write),
                 grid_lo: info.lo,
                 grid_cell: info.cell,
                 z_offset: z_offset as i32,
@@ -155,5 +192,9 @@ pub fn compute_sdf_grid(
         );
         display.finish();
     }
-    Ok(SdfGrid { texture, info })
+    Ok(SdfGrid {
+        texture,
+        cells,
+        info,
+    })
 }

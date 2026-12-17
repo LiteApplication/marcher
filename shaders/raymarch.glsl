@@ -65,6 +65,17 @@ float boxDistance(vec3 p, vec3 lo, vec3 hi) {{
 // Scene::bounded_functions) and the ones that skip a group of objects
 {scene_objects_function_definition}
 
+// The distance to the object with that index
+float objectDistance(int object, vec3 ray) {{
+    switch (object) {{
+{object_distance_cases}
+    }}
+    return 1.0e30;
+}}
+
+// The scene sampled on a grid before the first frame (see precompute/sdf_grid.rs), when there is one
+{sdf_grid_definition}
+
 // A normal function per object
 {normal_functions}
 
@@ -87,11 +98,13 @@ CollisionInfo getCollision(vec3 ray, vec3 rd) {{
 
 // SDF
 float sdf_scene(vec3 ray) {{
+    // Inside of the precomputed grid, the objects that cannot be the closest are skipped: the result is the same
+    uvec4 candidates;
+    if (sdfGridCandidates(ray, candidates)) {{
+        return sdfEvalCandidates(ray, candidates);
+    }}
     return {scene_unified_sdf};
 }}
-
-// The scene sampled on a grid before the first frame (see precompute/sdf_grid.rs), when there is one
-{sdf_grid_definition}
 
 // Same as sdf_scene, but far from the bounding box of an object (see Scene::bounded_functions) the distance
 // to the box is given instead of the one of the object. It is only a lower bound, so it is good to march
@@ -101,6 +114,11 @@ float sdf_scene_bounded(vec3 ray) {{
     float grid = sdfGridBound(ray);
     if (grid > SDF_GRID_USE_ABOVE) {{
         return grid;
+    }}
+    // Close to something, only the objects that can be the closest from here (precomputed per cell)
+    uvec4 candidates;
+    if (sdfGridCandidates(ray, candidates)) {{
+        return sdfEvalCandidates(ray, candidates);
     }}
     return {scene_bounded_sdf};
 }}

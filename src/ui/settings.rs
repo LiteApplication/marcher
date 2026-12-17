@@ -223,7 +223,7 @@ pub struct WithSettings<'s, U> {
     pub base: U,
     pub settings: &'s [Setting],
     /// The precomputed SDF of the scene (the `sdf_grid` uniform), when there is one
-    pub grid: Option<&'s glium::texture::Texture3d>,
+    pub grid: Option<&'s crate::precompute::sdf_grid::SdfGrid>,
 }
 
 impl<U: Uniforms> Uniforms for WithSettings<'_, U> {
@@ -245,7 +245,16 @@ impl<U: Uniforms> Uniforms for WithSettings<'_, U> {
                 ),
                 ..Default::default()
             };
-            f("sdf_grid", UniformValue::Texture3d(grid, Some(sampler)));
+            f("sdf_grid", UniformValue::Texture3d(&grid.texture, Some(sampler)));
+            if let Some(cells) = &grid.cells {
+                // Integers cannot be interpolated
+                let sampler = glium::uniforms::SamplerBehavior {
+                    minify_filter: glium::uniforms::MinifySamplerFilter::Nearest,
+                    magnify_filter: glium::uniforms::MagnifySamplerFilter::Nearest,
+                    ..sampler
+                };
+                f("sdf_cells", UniformValue::UnsignedTexture3d(cells, Some(sampler)));
+            }
         }
     }
 }

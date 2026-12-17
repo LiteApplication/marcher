@@ -64,16 +64,6 @@ impl Scene {
         GridInfo::glsl(self.sdf_grid.as_ref())
     }
 
-    /// The glsl expression of the exact distance to the closest object, with no shortcut: the grid has to be
-    /// continuous (a lower bound that jumps to the real distance when close would not interpolate well).
-    pub fn exact_sdf(&self) -> String {
-        self.scene_objects
-            .iter()
-            .map(|o| o.get_sdf())
-            .reduce(|a, b| format!("min({a},{b})"))
-            .unwrap_or("1.0e30".to_string())
-    }
-
     /// The glsl expression of the distance to an object for the SDF of the scene: through its bounding
     /// box when it has one
     fn sdf_call(&self, object: &dyn SceneObject, bounded: bool) -> String {
@@ -335,13 +325,18 @@ const float LIGHT_RADII[{size}] = float[{size}]({radii});",
             "float bestDist = {}(ray);\n    int bestIndex = 0;",
             first.get_function_name()
         );
+        // Inside of the SDF grid only the objects that can be the closest around here are looked at
+        let mut all = String::new();
         for (i, obj) in objects.enumerate() {
-            code += &format!(
-                "\n    {{ float d = {}(ray); if (d < bestDist) {{ bestDist = d; bestIndex = {}; }} }}",
+            all += &format!(
+                "\n        {{ float d = {}(ray); if (d < bestDist) {{ bestDist = d; bestIndex = {}; }} }}",
                 obj.get_function_name(),
                 i + 1
             );
         }
+        code += &format!(
+            "\n    uvec4 mask;\n    if (sdfGridCandidates(ray, mask)) {{\n        closestCandidate(ray, mask, bestDist, bestIndex);\n    }} else {{{all}\n    }}"
+        );
         code += "\n    if (bestDist <= SURF_DIST * SURF_DIST_TOLERENCE) {\n        collisionInfo.hit = true;\n        switch (bestIndex) {";
         for (i, obj) in self.scene_objects.iter().enumerate() {
             code += &format!(

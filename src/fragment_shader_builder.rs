@@ -175,6 +175,7 @@ impl TestFragmentBuilder {
             object_collision_id_definition = self.scene.define_collision_ids(&self.materials),
             collision_checks = self.scene.collision_checks(),
             normal_functions = self.scene.normal_functions(),
+            object_distance_cases = self.scene.object_distance_cases(),
             sdf_grid_definition = self.scene.sdf_grid_definition()
         )
     }
@@ -215,7 +216,9 @@ impl FragmentBuilder for TestFragmentBuilder {
             source: format!(
                 include_str!("../shaders/sdf_grid.glsl"),
                 object_sdf_definitions = self.object_functions_def(),
-                scene_exact_sdf = self.scene.exact_sdf()
+                object_distance_cases = self.scene.object_distance_cases(),
+                object_count = self.scene.all_object().len(),
+                mask_components = info.mask_components
             ),
             info,
         })
