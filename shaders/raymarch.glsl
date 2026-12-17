@@ -1,0 +1,139 @@
+// =========================================================================
+// Raycasting shared by every fragment shader: the scene (objects, SDF, normals), the
+// camera rays and the ray marching. The shaders only decide what to do with the hits,
+// so improving the marching here improves all of them.
+//
+// This file is a template that will get filled in at runtime (by
+// TestFragmentBuilder::raycast_definition) and then pasted in the shaders, where
+// the raycast_definition placeholder is. It is included at compile time so do not forget to
+// recompile if you modify it. It requires double curly brackets for templates reasons.
+// =========================================================================
+
+// The distance under which a ray is considered to have hit a surface
+#define SURF_DIST (1.0/1024.0)
+#define SURF_DIST_TOLERENCE ( 1.0 + (2.0 * SURF_DIST ))
+// How far a ray is moved out of the surface it just left, so it doesn't hit it again
+#define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
+// Same when the ray crosses the surface, it has to go further than a bounce would
+#define NUDGE_AFTER_REFRACT (SURF_DIST * 4)
+
+// The collisions that can happen
+{object_collision_id_definition}
+
+uniform int max_steps;
+uniform float max_dist;
+uniform vec3 camera_position;
+uniform mat3 camera_rotation_mat;
+uniform vec2 screen_size;
+
+const float PI = 3.14159265359;
+
+struct CollisionInfo {{
+    // Index into the MATERIAL array
+    uint materialId;
+    // Vector perpendicular to the surface
+    vec3 surfaceNormal;
+    // Self explanatory
+    vec3 hitPoint;
+    // Vector pointing towards the camera / previous hit point
+    vec3 viewDir;
+    // Did this ray hit a target
+    bool hit;
+    // Set by castRay: how far the ray went from its origin, and how many steps it took
+    float travelled;
+    int steps;
+}};
+
+vec3 rotateVector(vec3 vec) {{
+    return camera_rotation_mat * vec;
+}}
+
+// Direction of the camera ray going through a pixel, in the same coordinates as gl_FragCoord
+// (which can be moved by less than a pixel to sample inside of it). Its origin is camera_position.
+vec3 cameraRayDirection(vec2 pixel) {{
+    vec2 uv = (pixel - 0.5 * screen_size) / screen_size.y;
+    return rotateVector(normalize(vec3(uv.x, uv.y, -1.0)));
+}}
+
+// A distance function per object
+{scene_objects_function_definition}
+
+// A normal function per object
+{normal_functions}
+
+CollisionInfo getCollision(vec3 ray, vec3 rd) {{
+    CollisionInfo collisionInfo;
+
+    // Default values if we miss everything
+    collisionInfo.hit = false;
+    collisionInfo.materialId = 0u;
+    collisionInfo.surfaceNormal = vec3(0.0, 1.0, 0.0);
+    collisionInfo.hitPoint = ray;
+    collisionInfo.viewDir = -rd;
+    collisionInfo.travelled = 0.0;
+    collisionInfo.steps = 0;
+
+    {collision_checks}
+
+    return collisionInfo;
+}}
+
+// SDF
+float sdf_scene(vec3 ray) {{
+    return {scene_unified_sdf};
+}}
+
+// Marches from ro along rd (normalized) until a surface is hit, giving up after maxSteps steps or max_dist.
+// Inside of a transparent material the SDF is negative, so we march on its opposite. The normal of the
+// collision always faces the ray, whichever side of the surface it comes from.
+// On a miss, only collision.travelled and collision.steps are meaningful (travelled >= max_dist when the ray
+// left the scene, otherwise it ran out of steps).
+bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo collision) {{
+    float total_dist = 0.0;
+    int i = 0;
+    for (; i < maxSteps; i++) {{
+        vec3 p = ro + rd * total_dist;
+        float dist = inside ? -sdf_scene(p) : sdf_scene(p);
+
+        if (dist <= SURF_DIST) {{
+            collision = getCollision(p, rd);
+            collision.hit = true;
+            if (inside) {{
+                collision.surfaceNormal = -collision.surfaceNormal;
+            }}
+            collision.travelled = total_dist;
+            collision.steps = i;
+            return true;
+        }}
+
+        total_dist += dist;
+
+        if (total_dist >= max_dist) {{
+            break;
+        }}
+    }}
+    collision.hit = false;
+    collision.materialId = 0u;
+    collision.surfaceNormal = vec3(0.0, 1.0, 0.0);
+    collision.hitPoint = ro + rd * total_dist;
+    collision.viewDir = -rd;
+    collision.travelled = total_dist;
+    collision.steps = i;
+    return false;
+}}
+
+// Is there nothing between ro and the point at distance maxDist along rd (normalized)
+bool unoccluded(vec3 ro, vec3 rd, float maxDist) {{
+    float t = 0.0;
+    for (int i = 0; i < max_steps; i++) {{
+        float dist = sdf_scene(ro + rd * t);
+        if (dist <= SURF_DIST) {{
+            return false;
+        }}
+        t += dist;
+        if (t >= maxDist) {{
+            return true;
+        }}
+    }}
+    return false;
+}}

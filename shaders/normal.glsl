@@ -6,18 +6,12 @@
 // Also it requires double curly brackets for templates reasons
 // =========================================================================
 
-#define SURF_DIST (1.0/256.0)
-#define SURF_DIST_TOLERENCE 1.01
+
+// Ray marching, scene and camera rays shared by all the shaders
+{raycast_definition}
 #define MAX_REFLECTION 10
 
-// The collisions that can happen
-{object_collision_id_definition}
 
-uniform int max_steps;
-uniform float max_dist;
-uniform vec3 camera_position;
-uniform mat3 camera_rotation_mat;
-uniform vec2 screen_size;
 uniform uint seed_time;
 
 out vec4 color;
@@ -33,20 +27,6 @@ struct Material {{
 }};
 
 
-struct CollisionInfo {{
-    // Index into the MATERIAL array
-    uint materialId;
-    // Vector perpendicular to the surface
-    vec3 surfaceNormal;
-    // Self explanatory
-    vec3 hitPoint;
-    // Vector pointing towards the camera / previous hit point
-    vec3 viewDir;
-    // Did this ray hit a target
-    bool hit;
-}};
-
-const float PI = 3.14159265359;
 
 
 
@@ -54,66 +34,22 @@ const float PI = 3.14159265359;
 {material_list_definition};
 
 
-vec3 rotateVector(vec3 vec) {{
-    return camera_rotation_mat * vec;
-}}
 
-// A distance function per object
-{scene_objects_function_definition}
 
-// A normal function per object
-{normal_functions}
 
-CollisionInfo getCollision(vec3 ray, vec3 rd) {{
-    CollisionInfo collisionInfo;
 
-    // Default values if we miss everything
-    collisionInfo.hit = false;
-    collisionInfo.materialId = 0u;
-    collisionInfo.surfaceNormal = vec3(0.0, 1.0, 0.0);
-    collisionInfo.hitPoint = ray;
-    collisionInfo.viewDir = -rd;
-
-    {collision_checks}
-
-    return collisionInfo;
-}}
-
-// SDF
-float sdf_scene(vec3 ray) {{
-    return {scene_unified_sdf};
-}}
 
 // ----------------------------------------------------------------------------
 
 vec3 raymarch(vec3 ro, vec3 rd) {{
-    float total_dist = 0.0;
     CollisionInfo col;
-
-    for (int step = 0; step < max_steps; step++) {{
-        vec3 p = ro + rd * total_dist;
-        float dist = sdf_scene(p);
-
-        if (dist <= SURF_DIST) {{
-            col = getCollision(p, rd);
-            return col.surfaceNormal;
-        }}
-
-        total_dist += dist;
-
-        if (total_dist >= max_dist) {{
-            return vec3(1.0,1.0,1.0);
-        }}
+    if (castRay(ro, rd, false, max_steps, col)) {{
+        return col.surfaceNormal;
     }}
-
-    return vec3(0);
+    // White when the ray left the scene, black when it ran out of steps
+    return col.travelled >= max_dist ? vec3(1.0) : vec3(0.0);
 }}
 
 void main() {{
-    uvec2 pixelCoord = uvec2(gl_FragCoord.xy);
-    vec2 uv = ((gl_FragCoord.xy) - 0.5 * screen_size) / screen_size.y;
-    vec3 ray_origin = camera_position;
-    vec3 fragment_direction = normalize(vec3(uv.x, uv.y, -1.0));
-    vec3 ray_direction = rotateVector(fragment_direction);
-    color =  vec4(raymarch(ray_origin, ray_direction) / 2 + vec3(0.5), 1.0);
+    color = vec4(raymarch(camera_position, cameraRayDirection(gl_FragCoord.xy)) / 2 + vec3(0.5), 1.0);
 }}

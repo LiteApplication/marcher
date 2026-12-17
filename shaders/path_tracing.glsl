@@ -6,28 +6,20 @@
 // Also it requires double curly brackets for templates reasons
 // =========================================================================
 
-#define SURF_DIST (1.0/256.0)
-#define SURF_DIST_TOLERENCE 1.01
-#define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
-#define NUDGE_AFTER_REFRACT (SURF_DIST * 4)
+
+// Ray marching, scene and camera rays shared by all the shaders
+{raycast_definition}
 // Reflections a ray can make inside of a transparent material before being dropped
 #define MAX_INTERNAL_BOUNCES 2
 // Rays carrying less light than this are dropped
 #define MIN_RAY_WEIGHT 0.01
 
-// The collisions that can happen
-{object_collision_id_definition}
 
 // The emissive spheres of the scene, used as lights (NUM_LIGHTS and the LIGHT_* arrays)
 {lights_definition}
 
-uniform int max_steps;
-uniform float max_dist;
 uniform int max_reflection;
 uniform int num_rays;
-uniform vec3 camera_position;
-uniform mat3 camera_rotation_mat;
-uniform vec2 screen_size;
 uniform uint seed_time;
 // Hour of the day in [0, 24): the sun rises at 6 (+x), is at its highest at 12 and sets at 18 (-x)
 uniform float time_of_day;
@@ -49,20 +41,6 @@ struct Material {{
 }};
 
 
-struct CollisionInfo {{
-    // Index into the MATERIAL array
-    uint materialId;
-    // Vector perpendicular to the surface
-    vec3 surfaceNormal;
-    // Self explanatory
-    vec3 hitPoint;
-    // Vector pointing towards the camera / previous hit point
-    vec3 viewDir;
-    // Did this ray hit a target
-    bool hit;
-}};
-
-const float PI = 3.14159265359;
 
 
 
@@ -70,9 +48,6 @@ const float PI = 3.14159265359;
 {material_list_definition};
 
 
-vec3 rotateVector(vec3 vec) {{
-    return camera_rotation_mat * vec;
-}}
 
 uint rngState = 0;
 uint pcgHash(uint inputVal) {{
@@ -113,31 +88,9 @@ vec3 roughNormal(vec3 N, float roughness, vec3 rd) {{
     return dot(rd, Nm) < 0.0 ? Nm : N;
 }}
 
-// A distance function per object
-{scene_objects_function_definition}
 
-// A normal function per object
-{normal_functions}
 
-CollisionInfo getCollision(vec3 ray, vec3 rd) {{
-    CollisionInfo collisionInfo;
 
-    // Default values if we miss everything
-    collisionInfo.hit = false;
-    collisionInfo.materialId = 0u;
-    collisionInfo.surfaceNormal = vec3(0.0, 1.0, 0.0);
-    collisionInfo.hitPoint = ray;
-    collisionInfo.viewDir = -rd;
-
-    {collision_checks}
-
-    return collisionInfo;
-}}
-
-// SDF
-float sdf_scene(vec3 ray) {{
-    return {scene_unified_sdf};
-}}
 
 // Shamelessly yoinked from https://learnopengl.com/PBR/Lighting
 // ----------------------------------------------------------------------------
@@ -227,22 +180,6 @@ vec3 evalBRDF(Material mat, vec3 N, vec3 V, vec3 L, vec3 F0) {{
     return diffuse + specular;
 }}
 // ----------------------------------------------------------------------------
-
-// Is there nothing between ro and the point at distance maxDist along rd
-bool unoccluded(vec3 ro, vec3 rd, float maxDist) {{
-    float t = 0.0;
-    for (int step = 0; step < max_steps; step++) {{
-        float dist = sdf_scene(ro + rd * t);
-        if (dist <= SURF_DIST) {{
-            return false;
-        }}
-        t += dist;
-        if (t >= maxDist) {{
-            return true;
-        }}
-    }}
-    return false;
-}}
 
 // Direction pointing towards the sun
 vec3 sunDirection() {{
@@ -377,28 +314,8 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
     bool sampledLights = false;
 
     for (int bounce = 0; bounce < max_reflection; bounce++) {{
-        bool hit = false;
-        float total_dist = 0.0;
         CollisionInfo col;
-
-        for (int step = 0; step < max_steps; step++) {{
-            vec3 p = ro + rd * total_dist;
-            // Inside of a transparent material the SDF is negative, so we march on its opposite
-            float dist = inside ? -sdf_scene(p) : sdf_scene(p);
-
-            if (dist <= SURF_DIST) {{
-                col = getCollision(p, rd);
-                col.hit = true;
-                hit = true;
-                break;
-            }}
-
-            total_dist += dist;
-
-            if (total_dist >= max_dist) {{
-                break;
-            }}
-        }}
+        bool hit = castRay(ro, rd, inside, max_steps, col);
 
         if (!hit) {{
             // The sun is sampled directly after a diffuse bounce, so it is only seen by the other rays
@@ -414,8 +331,8 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
         }}
         sampledLights = false;
 
-        // Make the normal face the ray, whichever side of the surface it comes from
-        vec3 N = inside ? -col.surfaceNormal : col.surfaceNormal;
+        // castRay makes the normal face the ray, whichever side of the surface it comes from
+        vec3 N = col.surfaceNormal;
 
         if (randomFloat() < mat.transmission) {{
             // 2. Transparent surface: reflect or refract, picked with a probability equal to the Fresnel
@@ -497,11 +414,8 @@ void main() {{
     for (int s = 0; s < num_rays; s++) {{
         vec2 jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
         //vec2 jitter = vec2(0);
-        vec2 uv = ((gl_FragCoord.xy + jitter) - 0.5 * screen_size) / screen_size.y;
-
         vec3 ray_origin = camera_position;
-        vec3 fragment_direction = normalize(vec3(uv.x, uv.y, -1.0));
-        vec3 ray_direction = rotateVector(fragment_direction);
+        vec3 ray_direction = cameraRayDirection(gl_FragCoord.xy + jitter);
 
         total_radiance += raymarch(ray_origin, ray_direction);
     }}

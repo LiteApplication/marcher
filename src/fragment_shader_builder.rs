@@ -111,14 +111,27 @@ impl TestFragmentBuilder {
     }
 }
 
+impl TestFragmentBuilder {
+    /// The raycasting every shader shares (scene, camera rays, ray marching), see `shaders/raymarch.glsl`.
+    /// It goes where the shaders have `{raycast_definition}`.
+    fn raycast_definition(&self) -> String {
+        format!(
+            include_str!("../shaders/raymarch.glsl"),
+            scene_objects_function_definition = self.scene_objects_function_def(),
+            scene_unified_sdf = self.scene.get_global_sdf(),
+            object_collision_id_definition = self.scene.define_collision_ids(&self.materials),
+            collision_checks = self.scene.collision_checks(),
+            normal_functions = self.scene.normal_functions()
+        )
+    }
+}
+
 macro_rules! fill {
     ($self:ident, $path:literal $(, $name:ident = $value:expr)*) => {
         format!(
             include_str!($path),
             material_list_definition = $self.material_list_def(),
-            scene_objects_function_definition = $self.scene_objects_function_def(),
-            scene_unified_sdf = $self.scene.get_global_sdf(),
-            object_collision_id_definition = $self.scene.define_collision_ids(&$self.materials)
+            raycast_definition = $self.raycast_definition()
             $(, $name = $value)*
         )
     };
@@ -132,31 +145,13 @@ impl FragmentBuilder for TestFragmentBuilder {
     fn export_all(&self) -> Vec<(&'static str, String)> {
         vec![
             ("depth", fill!(self, "../shaders/depth.glsl")),
-            (
-                "normal",
-                fill!(
-                    self,
-                    "../shaders/normal.glsl",
-                    collision_checks = self.scene.collision_checks(),
-                    normal_functions = self.scene.normal_functions()
-                ),
-            ),
-            (
-                "pbr",
-                fill!(
-                    self,
-                    "../shaders/pbr.glsl",
-                    collision_checks = self.scene.collision_checks(),
-                    normal_functions = self.scene.normal_functions()
-                ),
-            ),
+            ("normal", fill!(self, "../shaders/normal.glsl")),
+            ("pbr", fill!(self, "../shaders/pbr.glsl")),
             (
                 "pbr_lights",
                 fill!(
                     self,
                     "../shaders/pbr_lights.glsl",
-                    collision_checks = self.scene.collision_checks(),
-                    normal_functions = self.scene.normal_functions(),
                     lights_definition = self.scene.lights_definition(),
                     scene_bounds_definition = self.scene.scene_bounds_definition()
                 ),
@@ -166,8 +161,6 @@ impl FragmentBuilder for TestFragmentBuilder {
                 fill!(
                     self,
                     "../shaders/path_tracing.glsl",
-                    collision_checks = self.scene.collision_checks(),
-                    normal_functions = self.scene.normal_functions(),
                     lights_definition = self.scene.lights_definition()
                 ),
             ),

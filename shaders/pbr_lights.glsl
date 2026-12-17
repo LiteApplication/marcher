@@ -6,14 +6,11 @@
 // Also it requires double curly brackets for templates reasons
 // =========================================================================
 
-#define SURF_DIST (1.0/1024.0)
-#define SURF_DIST_TOLERENCE ( 1.0 + (2.0 * SURF_DIST ))
-#define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
 
-// The collisions that can happen
-{object_collision_id_definition}
+// Ray marching, scene and camera rays shared by all the shaders
+{raycast_definition}
 
-#define NUDGE_AFTER_REFRACT (SURF_DIST * 4)
+
 // Reflections a ray can make inside of a transparent material before being dropped
 #define MAX_INTERNAL_BOUNCES 2
 // Rays carrying less light than this are dropped
@@ -34,8 +31,6 @@
 // Most rays waiting to be traced, and most rays traced for a pixel. The stack's size must be known at compile time, so the matching uniforms are clamped to these.
 #define RAY_STACK_SIZE_CAP 8
 #define MAX_RAYS_CAP 40
-uniform int max_steps;
-uniform float max_dist;
 uniform int max_reflection;
 // Limits for the rays that transparent surfaces split in two, clamped to the *_CAP defines
 uniform int max_rays;
@@ -51,9 +46,6 @@ uniform float light_power;
 uniform float time_of_day;
 // Scales the power of the sun, the directional light
 uniform float sun_intensity;
-uniform vec3 camera_position;
-uniform mat3 camera_rotation_mat;
-uniform vec2 screen_size;
 
 out vec4 color;
 
@@ -68,28 +60,11 @@ struct Material {{
 }};
 
 
-struct CollisionInfo {{
-    // Index into the MATERIAL array
-    uint materialId;
-    // Vector perpendicular to the surface
-    vec3 surfaceNormal;
-    // Self explanatory
-    vec3 hitPoint;
-    // Vector pointing towards the camera / previous hit point
-    vec3 viewDir;
-    // Did this ray hit a target
-    bool hit;
-}};
-
-const float PI = 3.14159265359;
 
 
 //const Material MATERIAL_LIST[...] = ...
 {material_list_definition};
 
-vec3 rotateVector(vec3 vec) {{
-    return camera_rotation_mat * vec;
-}}
 
 uint rngState = 0;
 uint pcgHash(uint inputVal) {{
@@ -130,31 +105,9 @@ vec3 roughNormal(vec3 N, float roughness, vec3 rd) {{
     return dot(rd, Nm) < 0.0 ? Nm : N;
 }}
 
-// A distance function per object
-{scene_objects_function_definition}
 
-// A normal function per object
-{normal_functions}
 
-CollisionInfo getCollision(vec3 ray, vec3 rd) {{
-    CollisionInfo collisionInfo;
 
-    // Default values if we miss everything
-    collisionInfo.hit = false;
-    collisionInfo.materialId = 0u;
-    collisionInfo.surfaceNormal = vec3(0.0, 1.0, 0.0);
-    collisionInfo.hitPoint = ray;
-    collisionInfo.viewDir = -rd;
-
-    {collision_checks}
-
-    return collisionInfo;
-}}
-
-// SDF
-float sdf_scene(vec3 ray) {{
-    return {scene_unified_sdf};
-}}
 
 // Shamelessly yoinked from https://learnopengl.com/PBR/Lighting
 // ----------------------------------------------------------------------------
@@ -435,31 +388,10 @@ struct Ray {{
     int internalBounces;
 }};
 
-// Marches until a surface is hit. Inside of a transparent material the SDF is negative, so we march on its opposite.
+// Marches a ray until it hits a surface
 bool marchRay(Ray ray, out CollisionInfo collision) {{
-    float total_dist = 0.0;
     int steps = ray.depth > 0 ? min(max_steps, MAX_STEPS_SECONDARY) : max_steps;
-    for (int i = 0; i < steps; i++) {{
-        vec3 p = ray.origin + ray.direction * total_dist;
-        float dist = ray.inside ? -sdf_scene(p) : sdf_scene(p);
-
-        if (dist <= SURF_DIST) {{
-            collision = getCollision(p, ray.direction);
-            collision.hit = true;
-            // Make the normal face the ray, whichever side of the surface it comes from
-            if (ray.inside) {{
-                collision.surfaceNormal = -collision.surfaceNormal;
-            }}
-            return true;
-        }}
-
-        total_dist += dist;
-
-        if (total_dist >= max_dist) {{
-            break;
-        }}
-    }}
-    return false;
+    return castRay(ray.origin, ray.direction, ray.inside, steps, collision);
 }}
 
 vec3 raymarch(vec3 ro, vec3 rd) {{
@@ -540,11 +472,7 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
 
 void main() {{
     rngState = pcgHash(uint(gl_FragCoord.x) + uint(gl_FragCoord.y) * uint(screen_size.x));
-    vec2 uv = (gl_FragCoord.xy - 0.5 * screen_size) / screen_size.y;
-
     vec3 ray_origin = camera_position;
-    vec3 fragment_direction = normalize(vec3(uv.x, uv.y, -1.0));
-    vec3 ray_direction = rotateVector(fragment_direction);
-
+    vec3 ray_direction = cameraRayDirection(gl_FragCoord.xy);
     color = vec4(raymarch(ray_origin, ray_direction), 1.0);
 }}
