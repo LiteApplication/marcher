@@ -12,6 +12,10 @@
 // The distance under which a ray is considered to have hit a surface
 #define SURF_DIST (1.0/1024.0)
 #define SURF_DIST_TOLERENCE ( 1.0 + (2.0 * SURF_DIST ))
+// Over-relaxed sphere tracing: the rays step RELAXATION times the distance to the scene, which saves steps when
+// the ray travels far from the surfaces. Where that stepped over a surface the ray goes back (see castRay).
+// 1.0 is the classic sphere tracing.
+#define RELAXATION 1.4
 // How far a ray is moved out of the surface it just left, so it doesn't hit it again
 #define NUDGE_AFTER_BOUNCE (SURF_DIST * 2)
 // Same when the ray crosses the surface, it has to go further than a bounce would
@@ -130,10 +134,24 @@ float sdf_scene_bounded(vec3 ray) {{
 // left the scene, otherwise it ran out of steps).
 bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo collision) {{
     float total_dist = 0.0;
+    // The distance of the previous step, and how far it went (more than that distance while relaxed)
+    float prevDist = 0.0;
+    float stepLength = 0.0;
+    float omega = RELAXATION;
     int i = 0;
     for (; i < maxSteps; i++) {{
         vec3 p = ro + rd * total_dist;
         float dist = inside ? -sdf_scene_bounded(p) : sdf_scene_bounded(p);
+
+        // The spheres of the two last points must overlap, or a surface could have been stepped over:
+        // then go back and continue from the previous point, without relaxation from now on
+        if (omega > 1.0 && dist + prevDist < stepLength) {{
+            total_dist += prevDist - stepLength;
+            omega = 1.0;
+            prevDist = 0.0;
+            stepLength = 0.0;
+            continue;
+        }}
 
         if (dist <= SURF_DIST) {{
             collision = getCollision(p, rd);
@@ -146,7 +164,9 @@ bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo coll
             return true;
         }}
 
-        total_dist += dist;
+        prevDist = dist;
+        stepLength = dist * omega;
+        total_dist += stepLength;
 
         if (total_dist >= max_dist) {{
             break;
@@ -165,12 +185,25 @@ bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo coll
 // Is there nothing between ro and the point at distance maxDist along rd (normalized)
 bool unoccluded(vec3 ro, vec3 rd, float maxDist) {{
     float t = 0.0;
+    float prevDist = 0.0;
+    float stepLength = 0.0;
+    float omega = RELAXATION;
     for (int i = 0; i < max_steps; i++) {{
         float dist = sdf_scene_bounded(ro + rd * t);
+        // Went through something: go back and continue without relaxation (see castRay)
+        if (omega > 1.0 && dist + prevDist < stepLength) {{
+            t += prevDist - stepLength;
+            omega = 1.0;
+            prevDist = 0.0;
+            stepLength = 0.0;
+            continue;
+        }}
         if (dist <= SURF_DIST) {{
             return false;
         }}
-        t += dist;
+        prevDist = dist;
+        stepLength = dist * omega;
+        t += stepLength;
         if (t >= maxDist) {{
             return true;
         }}
