@@ -28,7 +28,7 @@ use crate::{
     ui::{
         camera::MovementDirection,
         fps::{Benchmark, FpsCounter},
-        settings::{Setting, WithSettings, apply_overrides, settings_for},
+        settings::{Setting, WithSettings, accumulates, apply_overrides, settings_for},
     },
 };
 
@@ -49,6 +49,16 @@ pub(crate) struct Application {
     platform: WinitPlatform,
     renderer: imgui_glium_renderer::Renderer,
     show_ui: bool,
+    /// Set by `--average`: while the view doesn't change, the frames of the shaders that allow it are
+    /// averaged. The value is the number of frames to average before a screenshot is taken.
+    average: Option<u32>,
+    /// The running average of the frames, and how many frames it holds
+    accum: Option<glium::Texture2d>,
+    accum_count: u32,
+    /// The view the average was made for; the average restarts when it changes
+    accum_view: Option<(usize, [f32; 3], [f32; 2])>,
+    /// A setting was moved in the UI since the last frame
+    settings_changed: bool,
     vertex_buffer: VertexBuffer<Vertex>,
     pressed_keys: HashMap<KeyCode, bool>,
     camera: camera::Camera,
@@ -78,6 +88,7 @@ impl Application {
         shader: &str,
         benchmark: Option<f32>,
         setting_overrides: &[(String, String)],
+        average: Option<u32>,
     ) -> Result<Application> {
         //let (window, display) =
         //    glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
@@ -88,11 +99,14 @@ impl Application {
             display.get_opengl_renderer_string(),
             display.get_opengl_version_string()
         );
-        window
-            .set_cursor_grab(window::CursorGrabMode::Locked)
-            .or_else(|_| window.set_cursor_grab(window::CursorGrabMode::Confined))
-            .expect("unable to lock cursor in place");
-        window.set_cursor_visible(false);
+        // A screenshot must not depend on the mouse, so the cursor is left alone
+        if screenshot.is_none() {
+            window
+                .set_cursor_grab(window::CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(window::CursorGrabMode::Confined))
+                .expect("unable to lock cursor in place");
+            window.set_cursor_visible(false);
+        }
 
         let vertex_buffer = Self::create_fragment_display(&display)
             .context("could not create the fragment display")?;
@@ -132,6 +146,11 @@ impl Application {
             platform,
             renderer,
             show_ui: false,
+            average,
+            accum: None,
+            accum_count: 0,
+            accum_view: None,
+            settings_changed: false,
             pressed_keys: HashMap::new(),
             camera,
             last_cursor_position: PhysicalPosition { x: 0.0, y: 0.0 },
@@ -146,9 +165,10 @@ impl Application {
         })
     }
 
-    /// Whether the camera follows the mouse and the keys. Not during a benchmark, which needs the same view all along.
+    /// Whether the camera follows the mouse and the keys. Not during a benchmark or while waiting to
+    /// take a screenshot, which need the same view all along.
     fn camera_is_controlled(&self) -> bool {
-        self.benchmark.is_none()
+        self.benchmark.is_none() && self.screenshot.is_none()
     }
 
     fn handle_input(&mut self, key_event: KeyEvent) {
@@ -233,7 +253,11 @@ impl Application {
         let dt = frame_time.as_secs_f32().min(0.1);
         self.last_frame = now;
 
-        if let Some(fps) = self.fps.tick() {
+        // While a screenshot waits for its frames, the title shows the progress instead
+        let waiting_for_screenshot = self.screenshot.is_some() && self.average.is_some();
+        if let Some(fps) = self.fps.tick()
+            && !waiting_for_screenshot
+        {
             self.window
                 .set_title(&format!("marcher - {fps:.0} fps ({:.2} ms)", 1000.0 / fps));
         }
@@ -278,28 +302,102 @@ impl Application {
         let (width, height) = frame.get_dimensions();
         let screen_size: [f32; 2] = [width as f32, height as f32]; // This will be sent over to the GPU
 
-        let (_, program, settings) = &self.shaders[self.current_shader];
-        frame.clear_color(0.0, 0.0, 0.0, 1.0);
-        frame
-            .draw(
-                &self.vertex_buffer,
-                glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList),
-                program,
-                &WithSettings {
-                    base: uniform! {
-                    screen_size: screen_size,
-                    camera_position: self.camera.get_position(),
-                    camera_rotation_mat: self.camera.get_rotation_matrix(),
-                    // SAFETY : i don't care if it wraps around
-                    seed_time: self.start_time.elapsed().as_millis() as u32
-                    },
-                    settings,
-                },
-                &Default::default(),
-            )
-            .context("unable to draw the frame")
-            .unwrap();
+        let accumulating =
+            self.average.is_some() && accumulates(self.shaders[self.current_shader].0);
+        if accumulating {
+            // Start a new average when what is seen changes
+            let view = (
+                self.current_shader,
+                self.camera.get_position(),
+                self.camera.get_rotation(),
+            );
+            let resized = self
+                .accum
+                .as_ref()
+                .is_none_or(|t| t.dimensions() != (width, height));
+            if resized {
+                self.accum = Some(
+                    glium::Texture2d::empty_with_format(
+                        &self.display,
+                        glium::texture::UncompressedFloatFormat::F32F32F32F32,
+                        glium::texture::MipmapsOption::NoMipmap,
+                        width,
+                        height,
+                    )
+                    .context("unable to create the averaging texture")?,
+                );
+            }
+            let settings_changed = std::mem::take(&mut self.settings_changed);
+            if resized || settings_changed || self.accum_view != Some(view) {
+                self.accum_count = 0;
+                self.accum_view = Some(view);
+                // Cleared, as the first frame is blended with what is there
+                if let Some(accum) = &self.accum {
+                    accum.as_surface().clear_color(0.0, 0.0, 0.0, 1.0);
+                }
+            }
+            self.accum_count = self.accum_count.saturating_add(1);
+            if let (Some(frames), true) = (self.average, self.screenshot.is_some()) {
+                let percent = (self.accum_count * 100 / frames.max(1)).min(100);
+                self.window
+                    .set_title(&format!("marcher - rendering {percent}%"));
+            }
+        }
 
+        let (_, program, settings) = &self.shaders[self.current_shader];
+        // SAFETY : i don't care if it wraps around.
+        // Frames drawn within the same millisecond must not get the same noise, so the frame count is mixed in
+        let seed_time = (self.start_time.elapsed().as_millis() as u32)
+            ^ if accumulating {
+                self.accum_count.wrapping_mul(0x9E37_79B9)
+            } else {
+                0
+            };
+        let uniforms = WithSettings {
+            base: uniform! {
+            screen_size: screen_size,
+            camera_position: self.camera.get_position(),
+            camera_rotation_mat: self.camera.get_rotation_matrix(),
+            seed_time: seed_time
+            },
+            settings,
+        };
+        let primitives = glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList);
+        if let (true, Some(accum)) = (accumulating, &self.accum) {
+            // Blending with a weight of 1/n makes the texture the average of the n frames drawn so far
+            let blending = glium::BlendingFunction::Addition {
+                source: glium::LinearBlendingFactor::ConstantAlpha,
+                destination: glium::LinearBlendingFactor::OneMinusConstantAlpha,
+            };
+            let params = glium::DrawParameters {
+                blend: glium::Blend {
+                    color: blending,
+                    alpha: blending,
+                    constant_value: (0.0, 0.0, 0.0, 1.0 / self.accum_count as f32),
+                },
+                ..Default::default()
+            };
+            let mut target = accum.as_surface();
+            target
+                .draw(&self.vertex_buffer, primitives, program, &uniforms, &params)
+                .context("unable to draw the frame")
+                .unwrap();
+            target.fill(&frame, glium::uniforms::MagnifySamplerFilter::Nearest);
+        } else {
+            frame.clear_color(0.0, 0.0, 0.0, 1.0);
+            frame
+                .draw(
+                    &self.vertex_buffer,
+                    primitives,
+                    program,
+                    &uniforms,
+                    &Default::default(),
+                )
+                .context("unable to draw the frame")
+                .unwrap();
+        }
+
+        let mut settings_changed = false;
         if self.show_ui {
             self.platform
                 .prepare_frame(self.imgui.io_mut(), &self.window)
@@ -313,8 +411,11 @@ impl Application {
                     self.heatmap_requested = true;
                 }
                 ui.separator();
+                if accumulating {
+                    ui.text(format!("{} frames averaged", self.accum_count));
+                }
                 for setting in &mut self.shaders[self.current_shader].2 {
-                    setting.draw(ui);
+                    settings_changed |= setting.draw(ui);
                 }
             });
             self.platform.prepare_render(ui, &self.window);
@@ -335,7 +436,11 @@ impl Application {
             }
         }
 
-        let screenshot = match self.screenshot.take() {
+        self.settings_changed |= settings_changed;
+
+        // With `--average`, the screenshot waits for the requested number of frames
+        let averaging = accumulating && self.accum_count < self.average.unwrap_or(1);
+        let screenshot = match self.screenshot.take_if(|_| !averaging) {
             Some(path) => Some((path, self.capture(&frame, width, height)?)),
             None => None,
         };

@@ -33,6 +33,8 @@ uniform uint seed_time;
 uniform float time_of_day;
 // Scales the power of the sun, the directional light
 uniform float sun_intensity;
+// Scales the power of the emissive objects, the lights of the scene
+uniform float light_power;
 
 out vec4 color;
 
@@ -282,6 +284,7 @@ vec3 skyColor(vec3 rd, bool withSun) {{
 // p is the shading point, already nudged out of the surface.
 vec3 sampleSun(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
     vec3 sunDir = sunDirection();
+    if (sunDir.z < 0) return vec3(0.0); // exit early at night
     vec3 radiance = sunColor(sunDir) * sun_intensity;
     float NdotL = dot(N, sunDir);
     if (NdotL <= 0.0 || dot(radiance, radiance) == 0.0) {{
@@ -312,7 +315,7 @@ vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
     int i = min(int(randomFloat() * float(NUM_LIGHTS)), NUM_LIGHTS - 1);
     vec3 center = LIGHT_POSITIONS[i];
     float radius = LIGHT_RADII[i];
-    vec3 emission = LIGHT_EMISSIONS[i];
+    vec3 emission = LIGHT_EMISSIONS[i] * light_power;
 
     // Point on the sphere, uniform over its area
     vec3 lightN = vec3(0.0, 1.0, 0.0);
@@ -407,7 +410,7 @@ vec3 raymarch(vec3 ro, vec3 rd) {{
 
         // 1. Accumulate emissive light
         if (!(sampledLights && isOnLight(col.hitPoint))) {{
-            radiance += throughput * mat.emission;
+            radiance += throughput * mat.emission * light_power;
         }}
         sampledLights = false;
 

@@ -56,6 +56,11 @@ struct Args {
     #[arg(short = 's', long = "set", value_name = "NAME=VALUE", value_parser = parse_setting,
           allow_negative_numbers = true)]
     settings: Vec<(String, String)>,
+    /// Average the frames while the camera and the settings don't change, for the shaders with random
+    /// output (path_tracing). With `--screenshot`, the screenshot is taken once FRAMES frames are
+    /// averaged (1 if omitted)
+    #[arg(long, value_name = "FRAMES", num_args = 0..=1, default_missing_value = "1")]
+    average: Option<u32>,
 }
 
 fn parse_setting(s: &str) -> Result<(String, String), String> {
@@ -116,6 +121,7 @@ fn main() -> Result<()> {
         &args.shader,
         args.benchmark,
         &args.settings,
+        args.average,
     )
     .expect("could not initialise app");
     event_loop

@@ -75,7 +75,8 @@ impl Setting {
         Ok(())
     }
 
-    pub fn draw(&mut self, ui: &imgui::Ui) {
+    /// Draws the widget, and returns whether the value was changed
+    pub fn draw(&mut self, ui: &imgui::Ui) -> bool {
         let name = self.name();
         match self {
             Setting::Int { value, range, .. } => ui.slider(name, range.0, range.1, value),
@@ -84,7 +85,7 @@ impl Setting {
                 ui.slider_config(name, range.0, range.1).build_array(value)
             }
             Setting::Color { value, .. } => ui.color_edit3(name, value),
-        };
+        }
     }
 
     fn uniform(&self) -> UniformValue<'_> {
@@ -96,6 +97,11 @@ impl Setting {
             }
         }
     }
+}
+
+/// Whether the shader's output is random from frame to frame, so that frames can be averaged together
+pub fn accumulates(shader: &str) -> bool {
+    shader == "path_tracing"
 }
 
 /// The settings available for the fragment shader with that name (see `export_all`)
@@ -190,7 +196,12 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
             max_steps(100),
             max_dist,
             max_reflection(50),
-            num_rays(2, 128),
+            num_rays(1, 128),
+            Setting::Float {
+                name: "light_power",
+                value: 1.0,
+                range: (0.0, 200.0),
+            },
             // Hours: the sun rises at 6, peaks at 12 and sets at 18
             Setting::Float {
                 name: "time_of_day",

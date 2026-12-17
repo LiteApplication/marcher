@@ -62,7 +62,7 @@ impl Camera {
     pub fn get_position(&self) -> [f32; 3] {
         self.position
     }
-    pub fn _get_rotation(&self) -> [f32; 2] {
+    pub fn get_rotation(&self) -> [f32; 2] {
         self.rotation
     }
 
