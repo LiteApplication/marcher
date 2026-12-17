@@ -98,7 +98,7 @@ fn main() -> Result<()> {
         .expect("event loop building");
 
     // Either the shader is given and nothing is generated, or it comes from the scene
-    let fragment_builder: Box<dyn FragmentBuilder> = match &args.shader_file {
+    let mut fragment_builder: Box<dyn FragmentBuilder> = match &args.shader_file {
         Some(file) => Box::new(
             PregeneratedFragmentBuilder::from_file(file, &args.shader)
                 .with_context(|| format!("Unable to read {}", file.display()))?,
@@ -109,13 +109,10 @@ fn main() -> Result<()> {
         }
     };
 
-    if let Some(fso) = args.fragment_shader_output {
-        fragment_builder.debug_print(fso, &args.shader)?;
-    };
-
     let mut app = ui::Application::build(
         &event_loop,
-        &*fragment_builder,
+        &mut *fragment_builder,
+        args.fragment_shader_output,
         camera,
         args.screenshot,
         &args.shader,

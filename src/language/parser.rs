@@ -62,6 +62,8 @@ pub struct Def {
     pub name: String,
     pub params: Vec<Param>,
     pub body: DefBody,
+    /// Written with `simple` instead of `glsl`, only for a raw glsl body
+    pub simple: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +257,7 @@ fn build_def(pair: Pair<Rule>) -> Result<Def> {
     let name = inner.next().unwrap().as_str().to_string();
     let mut params = Vec::new();
     let mut body = None;
+    let mut simple = false;
     for p in inner {
         match p.as_rule() {
             Rule::param => params.push(build_param(p)?),
@@ -262,9 +265,11 @@ fn build_def(pair: Pair<Rule>) -> Result<Def> {
             Rule::body => {
                 let b = p.into_inner().next().unwrap();
                 body = Some(match b.as_rule() {
-                    // glsl_function_body -> glsl_raw
+                    // glsl_function_body -> glsl_keyword glsl_raw
                     Rule::glsl_function_body => {
-                        DefBody::Glsl(b.into_inner().next().unwrap().as_str().to_string())
+                        let mut parts = b.into_inner();
+                        simple = parts.next().unwrap().as_str() == "simple";
+                        DefBody::Glsl(parts.next().unwrap().as_str().to_string())
                     }
                     Rule::function_body => DefBody::Body(build_body(b)?),
                     rule => bail!("no AST builder for rule {rule:?}"),
@@ -278,6 +283,7 @@ fn build_def(pair: Pair<Rule>) -> Result<Def> {
         name,
         params,
         body: body.unwrap(),
+        simple,
     })
 }
 
@@ -492,6 +498,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_simple_keyword_like_glsl() {
+        let src = "shape A(ray p) simple { return length(p) - 1.0; }\nshape B(ray p) glsl { return 1.0; }\nshape C(ray p) simplex {}";
+        assert!(parse(src).is_err(), "simplex is not a keyword");
+        let file = parse(&src[..src.find("shape C").unwrap()]).unwrap();
+        let simple: Vec<bool> = file
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Def(def) => {
+                    assert!(matches!(&def.body, DefBody::Glsl(code) if code.contains("return")));
+                    def.simple
+                }
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(simple, [true, false]);
+    }
+
+    #[test]
     fn parses_glsl_shape() {
         let src = "shape Link(ray p, float le, float r1 = 0.1) glsl {\n  if (x) { y(); } // c\n  return 1.0;\n}\nmaterial M {}";
         let file = parse(src).unwrap();
@@ -500,11 +525,13 @@ mod tests {
             name,
             params,
             body: DefBody::Glsl(glsl),
+            simple,
         }) = &file.items[0]
         else {
             panic!()
         };
         assert_eq!(*kind, DefKind::Shape);
+        assert!(!simple);
         assert_eq!(name, "Link");
         assert_eq!(params.len(), 3);
         assert_eq!(params[2].default, Some(Expr::Float(0.1)));

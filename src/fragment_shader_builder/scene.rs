@@ -1,14 +1,19 @@
 pub use super::object::*;
 
+use std::collections::HashMap;
+
 use crate::{
     fragment_shader_builder::materials::MaterialList,
     language::values::{Evaluable, Vec3},
+    precompute::{bounds::Aabb, cost},
 };
 
 #[derive(Debug)]
 pub struct Scene {
     scene_objects: Vec<Box<dyn SceneObject>>,
     lights: Vec<Light>,
+    /// The bounding box of the objects that have one, by function name, see [`set_object_bounds`](Self::set_object_bounds)
+    object_bounds: HashMap<String, Aabb>,
 }
 
 impl Scene {
@@ -17,7 +22,71 @@ impl Scene {
         Self {
             scene_objects: Vec::new(),
             lights: Vec::new(),
+            object_bounds: HashMap::new(),
         }
+    }
+
+    /// Gives the bounding box of every object, in the order of [`all_object`](Self::all_object) (`None` when
+    /// it is not known), as found by the compute shader. The objects that have one, and a distance that is
+    /// expensive enough to be worth it (see [`cost::bounding_box_pays_off`]), are skipped by the
+    /// SDF when the ray is far from their box, see [`bounded_functions`](Self::bounded_functions).
+    pub fn set_object_bounds(&mut self, bounds: Vec<Option<Aabb>>) {
+        self.object_bounds = self
+            .scene_objects
+            .iter()
+            .zip(bounds)
+            .filter(|(object, _)| !object.is_simple() && cost::bounding_box_pays_off(object.get_cost()))
+            .filter_map(|(object, bound)| Some((object.get_function_name(), bound?)))
+            .collect();
+    }
+
+    /// The glsl expression of the distance to an object for the SDF of the scene: through its bounding
+    /// box when it has one
+    fn sdf_call(&self, object: &dyn SceneObject, bounded: bool) -> String {
+        let name = object.get_function_name();
+        if bounded && self.object_bounds.contains_key(&name) {
+            format!("bounded_{name}(ray)")
+        } else {
+            object.get_sdf()
+        }
+    }
+
+    /// A function `bounded_*` per object that has a bounding box: when the ray is far from the box, the
+    /// distance to the box is returned instead of the one of the object (it is never bigger).
+    pub fn bounded_functions(&self) -> String {
+        self.scene_objects
+            .iter()
+            .filter_map(|object| {
+                let name = object.get_function_name();
+                let aabb = self.object_bounds.get(&name)?;
+                let (lo, hi) = aabb.glsl_corners();
+                // Within this distance of the box the exact distance is computed, so the objects that the ray is
+                // about to hit are not approximated
+                let margin = 0.05;
+                Some(format!(
+                    "float bounded_{name}(vec3 ray) {{
+    float bound = boxDistance(ray, {lo}, {hi});
+    if (bound > {margin:?}) {{
+        return bound;
+    }}
+    return {sdf};
+}}",
+                    sdf = object.get_sdf()
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The `case` lines of the glsl `switch` of the bounds compute shader that give the distance to
+    /// the object with that index, one per object.
+    pub fn object_distance_cases(&self) -> String {
+        self.scene_objects
+            .iter()
+            .enumerate()
+            .map(|(i, object)| format!("        case {i}: return {}(ray);", object.get_function_name()))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Adds what an `object` of the language gave: objects go to the SDF like [`add_object`](Self::add_object),
@@ -110,12 +179,16 @@ impl Scene {
     /// The glsl expression of the distance to the closest thing in the scene: the `min` of every
     /// object, where a group of several objects is replaced by a call to its `sdf_group_*` function.
     /// It is `1` when the scene is empty.
-    pub fn get_global_sdf(&self) -> String {
+    ///
+    /// With `bounded`, the objects that have a bounding box are skipped when the ray is far from it, which
+    /// makes the result a lower bound of the distance: fine to march with, but not to measure how close a ray
+    /// passes to an object (soft shadows).
+    pub fn get_global_sdf(&self, bounded: bool) -> String {
         self.groups()
             .into_iter()
             .flat_map(|(id, members)| match id.filter(|_| members.len() > 1) {
                 Some(id) => vec![format!("sdf_group_{id}(ray)")],
-                None => members.iter().map(|m| m.get_sdf()).collect(),
+                None => members.iter().map(|m| self.sdf_call(*m, bounded)).collect(),
             })
             .reduce(|e1, e2| format!("min({},{})", e1, e2))
             .unwrap_or("1".to_string())

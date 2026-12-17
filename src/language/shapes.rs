@@ -311,7 +311,8 @@ fn glsl_shape(
         &definition.name,
         vec![(helper.clone(), function)],
         &format!("return {helper}({});", call_args.join(", ")),
-    ))
+    )
+    .with_simple(definition.simple))
 }
 
 /// `union(a, b, ...)`. The smooth union is `union_smooth` in the standard library.
@@ -632,7 +633,8 @@ fn shape_modifier(
                 &shapes,
                 vec![(helper.clone(), function)],
                 |e| format!("{}return {helper}({});", locals(e), call_args.join(", ")),
-            )))
+            )
+            .with_simple(definition.simple)))
         }
     }
 }
@@ -965,6 +967,35 @@ mod tests {
         let scene = ns.scene("A").unwrap();
         let code = scene.all_object()[0].get_normal_function();
         assert!(code.contains("NORMAL_CALCULATION_VECTOR"), "{code}");
+    }
+
+    #[test]
+    fn simple_shapes_skip_the_bounding_box_and_have_estimated_normals() {
+        use crate::precompute::bounds::Aabb;
+        let ns = namespace(
+            "material M {}
+             shape G(ray p) glsl { return length(p) - 1.0 + 0.0 * sin(p.x); }
+             shape S(ray p) simple { return length(p) - 1.0 + 0.0 * sin(p.x); }
+             transformer T(ray p) simple { p * 1.0 }
+             scene A {
+                 output: G().material(M)
+                 output: S().material(M)
+                 output: union(Sphere(), S().translate((1, 0, 0))).material(M)
+                 output: Sphere().T().material(M)
+             }",
+        );
+        let mut scene = ns.scene("A").unwrap();
+        let simple: Vec<bool> = scene.all_object().iter().map(|o| o.is_simple()).collect();
+        // the shape, a combination with it, and a shape with a simple transformer
+        assert_eq!(simple, [false, true, true, true]);
+        let aabb = Aabb {
+            min: [-1.0; 3],
+            max: [1.0; 3],
+        };
+        scene.set_object_bounds(vec![Some(aabb); 4]);
+        let functions = scene.bounded_functions();
+        assert_eq!(functions.matches("float bounded_").count(), 1, "{functions}");
+        assert!(scene.all_object()[1].get_normal_function().contains("NORMAL_CALCULATION_VECTOR"));
     }
 
     #[test]

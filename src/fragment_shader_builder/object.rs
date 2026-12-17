@@ -173,6 +173,15 @@ pub trait SceneObject: Debug {
             self.get_sdf()
         )
     }
+    /// How expensive the SDF is, in the units of [`cost`], if it is known
+    fn get_cost(&self) -> Option<f32> {
+        None
+    }
+    /// Written with the `simple` keyword: the scene doesn't test its bounding box, and its normal is
+    /// always estimated from the distance.
+    fn is_simple(&self) -> bool {
+        false
+    }
     /// Name of the glsl function that computes the SDF of this object, it has to be unique in the shader
     /// (see [`get_new_id`]).
     fn get_function_name(&self) -> String;
@@ -207,6 +216,8 @@ pub struct RayTransformation {
     placement: Option<Placement>,
     /// The name of the transformer, for the messages
     name: String,
+    /// Written with `simple`, see [`Shape::is_simple`]
+    simple: bool,
 }
 
 /// What a transformation does to a point (and to a size), inverted from the change it makes to the
@@ -273,6 +284,7 @@ impl RayTransformation {
             cost: None,
             placement: None,
             name: String::new(),
+            simple: false,
         }
     }
 
@@ -288,6 +300,12 @@ impl RayTransformation {
     /// Sets how expensive the expression is, see [`cost`](crate::precompute::cost).
     pub fn with_cost(mut self, cost: f32) -> Self {
         self.cost = Some(cost);
+        self
+    }
+
+    /// Marks the transformation as written with `simple`, see [`Shape::is_simple`].
+    pub fn with_simple(mut self, simple: bool) -> Self {
+        self.simple = simple;
         self
     }
 
@@ -326,6 +344,10 @@ pub struct Shape {
     /// How expensive the entry is, see [`cost`](crate::precompute::cost). Known when the shape was
     /// built from expressions, always when it has a gradient.
     cost: Option<f32>,
+    /// Written with the `simple` keyword: cheap to compute, so the objects made with it skip the bounding
+    /// box test (see [`SceneObject::is_simple`]) and always have their normal estimated from the distance.
+    /// A shape made of other shapes is simple when one of them is.
+    simple: bool,
 }
 
 /// Adds to `into` the functions of `from` whose name is not already in it, keeping their order.
@@ -352,7 +374,19 @@ impl Shape {
             bound: Bound::Unbounded,
             gradient: None,
             cost: None,
+            simple: false,
         }
+    }
+
+    /// Marks the shape as simple (it can't be undone), see [`is_simple`](Self::is_simple).
+    pub fn with_simple(mut self, simple: bool) -> Self {
+        self.simple |= simple;
+        self
+    }
+
+    /// Whether the shape was written with the `simple` keyword, or is made of a shape that was.
+    pub fn is_simple(&self) -> bool {
+        self.simple
     }
 
     /// Sets how expensive the entry is, see [`cost`](crate::precompute::cost).
@@ -417,6 +451,7 @@ impl Shape {
         }
         let entries: Vec<&str> = shapes.iter().map(|s| s.entry.as_str()).collect();
         Self::from_function(prefix, functions, &body(&entries))
+            .with_simple(shapes.iter().any(Shape::is_simple))
     }
 
     /// The same shape, with its ray changed before computing the distance
@@ -432,7 +467,8 @@ impl Shape {
                 transformation.expression, self.entry
             ),
         )
-        .with_cost(cost);
+        .with_cost(cost)
+        .with_simple(self.simple || transformation.simple);
         // chain rule: the gradient of f(T(ray)) is J * gradient(f)(T(ray)), J having the gradients of T as columns
         match (&self.gradient, &transformation.jacobian, transformation.cost) {
             (Some((gradient, gradient_cost)), Some((jacobian, jacobian_cost)), Some(applied)) => {
@@ -555,6 +591,8 @@ pub struct ArbitraryObject {
     gradient: Option<(String, f32)>,
     /// How expensive the SDF is, with the transformations, if it is known
     sdf_cost: Option<f32>,
+    /// See [`Shape::is_simple`]
+    simple: bool,
 }
 
 impl ArbitraryObject {
@@ -572,6 +610,7 @@ impl ArbitraryObject {
             group: None,
             gradient: None,
             sdf_cost: None,
+            simple: false,
         }
     }
 
@@ -583,6 +622,7 @@ impl ArbitraryObject {
         object.bound = shape.bound;
         object.gradient = shape.gradient;
         object.sdf_cost = shape.cost;
+        object.simple = shape.simple;
         object
     }
 
@@ -596,6 +636,7 @@ impl ArbitraryObject {
     pub fn add_ray_transformation(&mut self, transformation: RayTransformation) {
         merge_functions(&mut self.helper_functions, transformation.functions());
         self.bound = self.bound.moved(transformation.placement);
+        self.simple |= transformation.simple;
         self.sdf_cost = self.sdf_cost.zip(transformation.cost).map(|(a, b)| a + b);
         self.ray_transformations.push(transformation);
     }
@@ -630,6 +671,14 @@ impl SceneObject for ArbitraryObject {
         self.bound
     }
 
+    fn get_cost(&self) -> Option<f32> {
+        self.sdf_cost
+    }
+
+    fn is_simple(&self) -> bool {
+        self.simple
+    }
+
     /// The group set with [`set_group`](ArbitraryObject::set_group), if any.
     fn get_group(&self) -> Option<u32> {
         self.group
@@ -656,8 +705,8 @@ impl SceneObject for ArbitraryObject {
             .iter()
             .map(|t| t.jacobian.as_ref())
             .collect();
-        let (Some((gradient, gradient_cost)), Some(jacobians), Some(sdf_cost)) =
-            (&self.gradient, jacobians, self.sdf_cost)
+        let (Some((gradient, gradient_cost)), Some(jacobians), Some(sdf_cost), false) =
+            (&self.gradient, jacobians, self.sdf_cost, self.simple)
         else {
             return estimated();
         };

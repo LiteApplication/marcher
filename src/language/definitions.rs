@@ -125,6 +125,9 @@ pub struct Definition {
     pub name: String,
     pub params: Vec<Parameter>,
     pub body: DefinitionBody,
+    /// Written with `simple` instead of `glsl`: the objects that use it skip the bounding box test and
+    /// have their normal estimated, see [`Shape::is_simple`](crate::fragment_shader_builder::object::Shape::is_simple)
+    pub simple: bool,
 }
 
 impl Definition {
@@ -184,6 +187,7 @@ impl Definition {
             name: def.name,
             params,
             body,
+            simple: def.simple,
         })
     }
 }
@@ -452,7 +456,8 @@ impl Definition {
                         return Ok(RayTransformation::new(replace_identifiers(
                             &expression,
                             &values,
-                        )));
+                        ))
+                        .with_simple(self.simple));
                     }
                     // Anything longer becomes a function that takes the parameters as arguments
                     None => {
@@ -480,7 +485,8 @@ impl Definition {
                         return Ok(RayTransformation::with_functions(
                             format!("{name}({call_args})"),
                             vec![(name, function)],
-                        ));
+                        )
+                        .with_simple(self.simple));
                     }
                 }
             }

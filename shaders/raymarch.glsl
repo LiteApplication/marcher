@@ -55,7 +55,14 @@ vec3 cameraRayDirection(vec2 pixel) {{
     return rotateVector(normalize(vec3(uv.x, uv.y, -1.0)));
 }}
 
-// A distance function per object
+// The distance from p to the box from lo to hi (0 inside). An infinite side is a very big value, which
+// doesn't overflow here since only the positive parts are squared.
+float boxDistance(vec3 p, vec3 lo, vec3 hi) {{
+    return length(max(max(lo - p, p - hi), 0.0));
+}}
+
+// A distance function per object, then the ones that skip it when it is far from its bounding box (see
+// Scene::bounded_functions) and the ones that skip a group of objects
 {scene_objects_function_definition}
 
 // A normal function per object
@@ -83,6 +90,13 @@ float sdf_scene(vec3 ray) {{
     return {scene_unified_sdf};
 }}
 
+// Same as sdf_scene, but far from the bounding box of an object (see Scene::bounded_functions) the distance
+// to the box is given instead of the one of the object. It is only a lower bound, so it is good to march
+// with but not to measure how close a ray passes to something, like the soft shadows do.
+float sdf_scene_bounded(vec3 ray) {{
+    return {scene_bounded_sdf};
+}}
+
 // Marches from ro along rd (normalized) until a surface is hit, giving up after maxSteps steps or max_dist.
 // Inside of a transparent material the SDF is negative, so we march on its opposite. The normal of the
 // collision always faces the ray, whichever side of the surface it comes from.
@@ -93,7 +107,7 @@ bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo coll
     int i = 0;
     for (; i < maxSteps; i++) {{
         vec3 p = ro + rd * total_dist;
-        float dist = inside ? -sdf_scene(p) : sdf_scene(p);
+        float dist = inside ? -sdf_scene_bounded(p) : sdf_scene_bounded(p);
 
         if (dist <= SURF_DIST) {{
             collision = getCollision(p, rd);
@@ -126,7 +140,7 @@ bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo coll
 bool unoccluded(vec3 ro, vec3 rd, float maxDist) {{
     float t = 0.0;
     for (int i = 0; i < max_steps; i++) {{
-        float dist = sdf_scene(ro + rd * t);
+        float dist = sdf_scene_bounded(ro + rd * t);
         if (dist <= SURF_DIST) {{
             return false;
         }}

@@ -2,7 +2,10 @@ use std::{fs, io::Write, path};
 
 use anyhow::Context;
 
-use crate::fragment_shader_builder::{materials::MaterialList, scene::Scene};
+use crate::{
+    fragment_shader_builder::{materials::MaterialList, scene::Scene},
+    precompute::bounds::{Aabb, CELLS},
+};
 
 pub mod materials;
 pub mod object;
@@ -11,6 +14,16 @@ pub mod scene;
 /// This is the trait that will build the vertex shader, which when executed will do all the rendering of the scene
 pub trait FragmentBuilder {
     fn export(&self) -> String;
+
+    /// The compute shader that finds the bounding box of the objects (see `precompute::bounds`), if there
+    /// is something to find. Its result goes to [`set_object_bounds`](Self::set_object_bounds).
+    fn bounds_shader(&self) -> Option<BoundsShader> {
+        None
+    }
+
+    /// Gives the bounding box of each object found by the [`bounds_shader`](Self::bounds_shader), which
+    /// the next [`export_all`](Self::export_all) uses to skip objects that are far from the ray.
+    fn set_object_bounds(&mut self, _bounds: Vec<Option<Aabb>>) {}
 
     /// Every selectable fragment shader, as (name, source)
     fn export_all(&self) -> Vec<(&'static str, String)> {
@@ -32,6 +45,13 @@ pub trait FragmentBuilder {
         }
         Ok(())
     }
+}
+
+/// The compute shader that finds the bounding boxes, see [`FragmentBuilder::bounds_shader`]
+pub struct BoundsShader {
+    pub source: String,
+    /// The number of objects it looks for, which is the number of boxes it gives
+    pub object_count: usize,
 }
 
 /// A fragment shader that was generated before (see `--fragment-shader-output`), used as it is:
@@ -72,11 +92,9 @@ impl TestFragmentBuilder {
         Self { materials, scene }
     }
 
-    /// Build the GLSL function sections with:
-    /// - All the objects types from [Scene::all_object]s
-    /// - All the objects
-    /// - All the grouped objects
-    fn scene_objects_function_def(&self) -> String {
+    /// The GLSL functions of the objects from [Scene::all_object]: the helpers they rely on, then
+    /// one SDF per object
+    fn object_functions_def(&self) -> String {
         let objects = self.scene.all_object();
         let mut helpers: Vec<(String, String)> = Vec::new();
         for (name, code) in objects
@@ -91,9 +109,24 @@ impl TestFragmentBuilder {
             .into_iter()
             .map(|(_, code)| code)
             .chain(objects.iter().map(|so| so.get_sdf_function()))
-            .chain([self.scene.group_functions()])
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Build the GLSL function sections with:
+    /// - All the objects types from [Scene::all_object]s
+    /// - All the objects
+    /// - The ones that skip an object far from its bounding box, and all the grouped objects
+    ///
+    /// Everything the SDF of the scene needs: the functions of the objects, then the ones that skip them
+    /// when they are far (which need the first ones, and are used by the groups)
+    fn scene_objects_function_def(&self) -> String {
+        [
+            self.object_functions_def(),
+            self.scene.bounded_functions(),
+            self.scene.group_functions(),
+        ]
+        .join("\n")
     }
 
     fn material_list_def(&self) -> String {
@@ -118,7 +151,8 @@ impl TestFragmentBuilder {
         format!(
             include_str!("../shaders/raymarch.glsl"),
             scene_objects_function_definition = self.scene_objects_function_def(),
-            scene_unified_sdf = self.scene.get_global_sdf(),
+            scene_unified_sdf = self.scene.get_global_sdf(false),
+            scene_bounded_sdf = self.scene.get_global_sdf(true),
             object_collision_id_definition = self.scene.define_collision_ids(&self.materials),
             collision_checks = self.scene.collision_checks(),
             normal_functions = self.scene.normal_functions()
@@ -138,6 +172,23 @@ macro_rules! fill {
 }
 
 impl FragmentBuilder for TestFragmentBuilder {
+    fn bounds_shader(&self) -> Option<BoundsShader> {
+        let object_count = self.scene.all_object().len();
+        (object_count > 0).then(|| BoundsShader {
+            source: format!(
+                include_str!("../shaders/bounds.glsl"),
+                cells = CELLS,
+                object_sdf_definitions = self.object_functions_def(),
+                object_distance_cases = self.scene.object_distance_cases()
+            ),
+            object_count,
+        })
+    }
+
+    fn set_object_bounds(&mut self, bounds: Vec<Option<Aabb>>) {
+        self.scene.set_object_bounds(bounds);
+    }
+
     fn export(&self) -> String {
         fill!(self, "../shaders/depth.glsl")
     }

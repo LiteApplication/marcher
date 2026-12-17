@@ -59,9 +59,12 @@ primary                = _{ function_call | path | tuple | group }
 swizzle                = @{ ASCII_ALPHA_LOWER{1,4} ~ !(ASCII_ALPHANUMERIC | "_") }
 
 // shape Link(ray p, float r) glsl { ...raw glsl... }
+// `simple` is the same, for a shape that is cheap to compute: no bounding box test, and its normal is always estimated
+// from its distance (see Shape::simple).
 // `$` = compound-atomic: no implicit whitespace/comment skipping inside, so the text is kept verbatim.
 // `@` on glsl_raw makes its inner rules silent, so it yields a single token holding the raw text.
-glsl_function_body = ${ "glsl" ~ WHITESPACE* ~ "{" ~ glsl_raw ~ "}" }
+glsl_function_body = ${ glsl_keyword ~ WHITESPACE* ~ "{" ~ glsl_raw ~ "}" }
+glsl_keyword       = @{ ("glsl" | "simple") ~ !(ASCII_ALPHANUMERIC | "_") }
 glsl_raw           = @{ glsl_chunk* }
 // a chunk is either a balanced `{ ... }` group or any single char that isn't a brace
 glsl_chunk = _{ "{" ~ glsl_chunk* ~ "}" | !("{" | "}") ~ ANY }

@@ -13,6 +13,17 @@ use crate::{
 /// Multiplying a `mat3` by a `vec3`
 pub const MAT3_TIMES_VEC3: f32 = 15.0;
 
+/// Testing a point against a bounding box (see `Scene::bounded_functions`): the distance to the box, which is
+/// a vector subtraction on each side, a `max` and a length
+pub const BOX_DISTANCE: f32 = 4.0 * 3.0 + 2.0 * 3.0 - 1.0 + SPECIAL;
+
+/// Whether skipping an object that is far from its bounding box saves more than the box costs to test, for
+/// an object whose distance costs `sdf` (`None` when it is not known). The box is tested every time, and the
+/// distance only saved when the ray is far, so it has to be a lot cheaper to be worth it.
+pub fn bounding_box_pays_off(sdf: Option<f32>) -> bool {
+    sdf.is_none_or(|sdf| sdf > 3.0 * BOX_DISTANCE)
+}
+
 /// What is done with a gradient to get a normal: the length, the division, and a check for a null gradient
 const NORMALIZE: f32 = 16.0;
 

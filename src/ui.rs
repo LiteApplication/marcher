@@ -25,6 +25,7 @@ use glium::{
 
 use crate::{
     graphical_types::Vertex,
+    precompute::bounds::compute_bounds,
     ui::{
         camera::MovementDirection,
         fps::{Benchmark, FpsCounter},
@@ -82,7 +83,8 @@ impl Application {
     /// If `benchmark` is set (in seconds), the frame rate is measured for that long, printed, and the app exits.
     pub fn build(
         event_loop: &EventLoop<()>,
-        fragment_builder: &dyn FragmentBuilder,
+        fragment_builder: &mut dyn FragmentBuilder,
+        fragment_shader_output: Option<PathBuf>,
         camera: camera::Camera,
         screenshot: Option<PathBuf>,
         shader: &str,
@@ -110,6 +112,28 @@ impl Application {
 
         let vertex_buffer = Self::create_fragment_display(&display)
             .context("could not create the fragment display")?;
+        // Preprocessing: the bounding box of every object, which the shaders use to skip them
+        if let Some(bounds_shader) = fragment_builder.bounds_shader() {
+            let start = Instant::now();
+            match compute_bounds(&display, &bounds_shader.source, bounds_shader.object_count) {
+                Ok(bounds) => {
+                    println!(
+                        "Computed the bounding boxes of {} objects ({} bounded) in {:.1} ms",
+                        bounds.len(),
+                        bounds.iter().flatten().count(),
+                        start.elapsed().as_secs_f32() * 1000.0
+                    );
+                    fragment_builder.set_object_bounds(bounds);
+                }
+                Err(error) => eprintln!(
+                    "Unable to compute the bounding boxes, rendering without them: {error:#}"
+                ),
+            }
+        }
+        // Written before the shaders are compiled, so that it is there when they don't compile
+        if let Some(destination) = fragment_shader_output {
+            fragment_builder.debug_print(destination, shader)?;
+        }
         let exported = fragment_builder.export_all();
         let sources = exported.iter().map(|(_, src)| src.clone()).collect();
         let mut shaders =
