@@ -250,22 +250,64 @@ vec3 sampleSun(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
     return brdf * radiance * NdotL;
 }}
 
-// Does this point lie on the surface of one of the lights. Their emission is already counted by the
-// direct illumination, so a ray that hits them after a diffuse bounce must not count it twice.
-bool isOnLight(vec3 p) {{
-    for (int i = 0; i < NUM_LIGHTS; i++) {{
-        if (abs(length(p - LIGHT_POSITIONS[i]) - LIGHT_RADII[i]) < SURF_DIST * 4.0) {{
-            return true;
-        }}
-    }}
-    return false;
+#if NUM_LIGHTS > 0
+// How much a light is expected to light the point p, used to pick the lights that matter the most more often:
+// its power over the squared distance (for a point light the emission is the intensity)
+float lightWeight(int i, vec3 p) {{
+    vec3 emission = LIGHT_EMISSIONS[i] * light_power;
+    float power = dot(emission, vec3(0.2126, 0.7152, 0.0722));
+    float radius = LIGHT_RADII[i];
+    vec3 toLight = LIGHT_POSITIONS[i] - p;
+    float dist2 = max(dot(toLight, toLight), radius * radius + 1.0e-4);
+    return power * (radius > 0.0 ? 4.0 * PI * radius * radius : 1.0) / dist2;
 }}
 
-// Direct illumination from one light picked at random (next event estimation).
-// p is the shading point, already nudged out of the surface.
+float lightWeightsSum(vec3 p) {{
+    float sum = 0.0;
+    for (int i = 0; i < NUM_LIGHTS; i++) {{
+        sum += lightWeight(i, p);
+    }}
+    return sum;
+}}
+#endif
+
+// The index of the light whose surface contains this point, or -1. Their emission is sampled directly
+// after a diffuse bounce, so a ray that hits them then must not count all of it again (see the MIS in raymarch).
+int lightAt(vec3 p) {{
+    for (int i = 0; i < NUM_LIGHTS; i++) {{
+        if (LIGHT_RADII[i] > 0.0 && abs(length(p - LIGHT_POSITIONS[i]) - LIGHT_RADII[i]) < SURF_DIST * 4.0) {{
+            return i;
+        }}
+    }}
+    return -1;
+}}
+
+// Direct illumination from one light picked at random (next event estimation), the lights that are
+// the brightest for the point being picked more often.
+// The result is weighted against the chance that a ray bouncing off the surface hits that light by itself
+// (multiple importance sampling, the other half is in raymarch), so sampling the lights is not
+// wasted on glossy surfaces. p is the shading point, already nudged out of the surface.
 vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
 #if NUM_LIGHTS > 0
-    int i = min(int(randomFloat() * float(NUM_LIGHTS)), NUM_LIGHTS - 1);
+    float total = lightWeightsSum(p);
+    if (total <= 0.0) {{
+        return vec3(0.0);
+    }}
+    float pick = randomFloat() * total;
+    int i = NUM_LIGHTS - 1;
+    float pLight = 0.0;
+    for (int j = 0; j < NUM_LIGHTS; j++) {{
+        float w = lightWeight(j, p);
+        if (pick < w || j == NUM_LIGHTS - 1) {{
+            i = j;
+            pLight = w / total;
+            break;
+        }}
+        pick -= w;
+    }}
+    if (pLight <= 0.0) {{
+        return vec3(0.0);
+    }}
     vec3 center = LIGHT_POSITIONS[i];
     float radius = LIGHT_RADII[i];
     vec3 emission = LIGHT_EMISSIONS[i] * light_power;
@@ -293,12 +335,17 @@ vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
 
     // Converts the area density of the sample into a density over the solid angle
     float geometry;
+    float misWeight = 1.0;
     if (radius > 0.0) {{
         float cosLight = dot(lightN, -L);
         if (cosLight <= 0.0) {{
             return vec3(0.0);
         }}
         geometry = cosLight * 4.0 * PI * radius * radius / dist2;
+        // Density over the solid angle of this sample, and of a cosine-weighted bounce going the same way
+        float pdfLight = pLight / geometry;
+        float pdfBounce = NdotL / PI;
+        misWeight = pdfLight * pdfLight / (pdfLight * pdfLight + pdfBounce * pdfBounce);
     }} else {{
         // A point light, its emission is the intensity
         geometry = 1.0 / dist2;
@@ -312,8 +359,8 @@ vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
         return vec3(0.0);
     }}
 
-    // Dividing by the probability of picking this light, 1/NUM_LIGHTS
-    return brdf * emission * NdotL * geometry * float(NUM_LIGHTS);
+    // Dividing by the probability of picking this light
+    return brdf * emission * NdotL * geometry / pLight * misWeight;
 #else
     return vec3(0.0);
 #endif
@@ -389,8 +436,11 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
     // Is the ray travelling inside of a transparent material
     bool inside = false;
     int internalBounces = 0;
-    // The last bounce was diffuse, so the lights were sampled directly
+    // The last bounce was diffuse, so the lights were sampled directly. Then, where it was and the
+    // density of the direction it took, to weigh the light that the new ray may hit against that sampling
     bool sampledLights = false;
+    vec3 previousPoint = ro;
+    float previousPdf = 1.0;
 
     for (int bounce = 0; bounce < max_reflection; bounce++) {{
         CollisionInfo col;
@@ -414,8 +464,20 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
         Material mat = MATERIAL_LIST[col.materialId];
 
         // 1. Accumulate emissive light
-        if (!(sampledLights && isOnLight(col.hitPoint))) {{
+        int light = sampledLights ? lightAt(col.hitPoint) : -1;
+        if (light < 0) {{
             radiance += throughput * mat.emission * light_power;
+        }} else {{
+#if NUM_LIGHTS > 0
+            // A light that was also sampled directly: the share of the light that sampling did not count
+            vec3 toHit = col.hitPoint - previousPoint;
+            float radius = LIGHT_RADII[light];
+            float cosLight = max(dot(normalize(col.hitPoint - LIGHT_POSITIONS[light]), -rd), 1.0e-4);
+            float pLight = lightWeight(light, previousPoint) / lightWeightsSum(previousPoint);
+            float pdfLight = pLight * dot(toHit, toHit) / (cosLight * 4.0 * PI * radius * radius);
+            float misWeight = previousPdf * previousPdf / (previousPdf * previousPdf + pdfLight * pdfLight);
+            radiance += throughput * mat.emission * light_power * misWeight;
+#endif
         }}
         sampledLights = false;
 
@@ -465,6 +527,8 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
             radiance += throughput * sampleDirectLight(mat, N, V, shadingPoint, F0);
             radiance += throughput * sampleSun(mat, N, V, shadingPoint, F0);
             sampledLights = true;
+            previousPoint = shadingPoint;
+            previousPdf = max(dot(N, newDir), 1.0e-4) / PI;
 
             vec3 brdf = evalBRDF(mat, N, V, newDir, F0);
             throughput *= PI * brdf;
