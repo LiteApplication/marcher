@@ -737,14 +737,20 @@ impl SceneObject for ArbitraryObject {
                 )
             })
             .collect();
+        // The gradient of some shapes is 0 inside of them (a box is the distance to its outside), so a point just
+        // below the surface, where the rays that leave a transparent material end, falls back on the estimation
+        let name = self.get_normal_function_name();
+        let estimated_name = format!("{name}_estimated");
         format!(
-            "vec3 {name}(vec3 ray) {{
+            "{estimation}
+vec3 {name}(vec3 ray) {{
+    vec3 start = ray;
     mat3 jacobian = mat3(1.0);
 {steps}    vec3 g = jacobian * {gradient}(ray);
     float l = length(g);
-    return l > 1e-12 ? g / l : vec3(0.0, 1.0, 0.0);
+    return l > 1e-12 ? g / l : {estimated_name}(start);
 }}",
-            name = self.get_normal_function_name()
+            estimation = finite_difference_normal(&estimated_name, &self.get_function_name())
         )
     }
 

@@ -317,30 +317,26 @@ const float LIGHT_RADII[{size}] = float[{size}]({radii});",
     /// Finds the object that is the closest to `ray`, so that overlapping objects don't depend on
     /// their order, and gives the material and the normal of that object if it is close enough.
     pub fn collision_checks(&self) -> String {
-        let mut objects = self.scene_objects.iter();
-        let Some(first) = objects.next() else {
+        if self.scene_objects.is_empty() {
             return String::new();
-        };
-        let mut code = format!(
-            "float bestDist = {}(ray);\n    int bestIndex = 0;",
-            first.get_function_name()
-        );
+        }
+        let mut code = String::from("float bestDist = 1.0e30;\n    int bestIndex = 0;");
         // Inside of the SDF grid only the objects that can be the closest around here are looked at
         let mut all = String::new();
-        for (i, obj) in objects.enumerate() {
+        for (i, obj) in self.scene_objects.iter().enumerate() {
             all += &format!(
                 "\n        {{ float d = {}(ray); if (d < bestDist) {{ bestDist = d; bestIndex = {}; }} }}",
                 obj.get_function_name(),
-                i + 1
+                i
             );
         }
         code += &format!(
-            "\n    uvec4 mask;\n    if (sdfGridCandidates(ray, mask)) {{\n        closestCandidate(ray, mask, bestDist, bestIndex);\n    }} else {{{all}\n    }}"
+            "\n    uvec4 mask;\n    if (sdfGridCandidates(ray, mask)) {{\n        closestCandidate(ray, mask, bestDist, bestIndex);\n    }}\n#if !(SDF_GRID && SDF_GRID_OUTSIDE_EMPTY)\n    else {{{all}\n    }}\n#endif"
         );
         code += "\n    if (bestDist <= SURF_DIST * SURF_DIST_TOLERENCE) {\n        collisionInfo.hit = true;\n        switch (bestIndex) {";
         for (i, obj) in self.scene_objects.iter().enumerate() {
             code += &format!(
-                "\n        case {i}: collisionInfo.materialId = COLLISION_{name}; collisionInfo.surfaceNormal = {normal}; break;",
+                "\n        case {i}: collisionInfo.materialId = COLLISION_{name}; if (withNormal) {{ collisionInfo.surfaceNormal = {normal}; }} break;",
                 name = obj.get_function_name(),
                 normal = obj.get_normal()
             );

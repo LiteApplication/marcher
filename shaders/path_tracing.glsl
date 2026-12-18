@@ -233,10 +233,51 @@ vec3 skyColor(vec3 rd, bool withSun) {{
     return sky;
 }}
 
+// How much of the light goes from ro along rd (normalized) over maxDist: a color, black when an opaque
+// object is in the way. Transparent materials let it through, tinted by their color, and without being bent
+// (the glass is thin, and the light is not sampled where it ends up after a refraction anyway).
+vec3 lightTransmittance(vec3 ro, vec3 rd, float maxDist) {{
+    vec3 result = vec3(1.0);
+    vec3 origin = ro;
+    float remaining = maxDist;
+    // Alternates between going through the air and through a material (a single call of castRayLimited,
+    // which is big, as the shader compiler repeats every call)
+    bool inside = false;
+    for (int crossing = 0; crossing < 8; crossing++) {{
+        CollisionInfo col;
+        if (!castRayLimited(origin, rd, inside, max_steps, remaining, false, col)) {{
+            // Reached the light (or left the scene), or ran out of steps, or the light is inside of a material
+            return (!inside && col.travelled >= remaining) ? result : vec3(0.0);
+        }}
+        if (!inside) {{
+            Material mat = MATERIAL_LIST[col.materialId];
+            if (mat.transmission <= 0.0) {{
+                return vec3(0.0);
+            }}
+            // Reflected part at the way in and the way out, then the tint
+            float F0 = iorToF0(mat.ior);
+            float F = F0 + (1.0 - F0) * pow(clamp(1.0 - abs(dot(col.surfaceNormal, rd)), 0.0, 1.0), 5.0);
+            result *= mat.transmission * (1.0 - F) * (1.0 - F) * mat.albedo;
+        }}
+        // Crossed a surface, on to the other side of it
+        inside = !inside;
+        origin = col.hitPoint + rd * NUDGE_AFTER_REFRACT;
+        remaining = maxDist - dot(origin - ro, rd);
+        if (remaining <= 0.0) {{
+            return inside ? vec3(0.0) : result;
+        }}
+    }}
+    return vec3(0.0);
+}}
+
 // Direct illumination from the sun, it is far enough for its rays to be parallel.
 // p is the shading point, already nudged out of the surface.
-vec3 sampleSun(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
+// It does not check that the light gets to the point (see lightTransmittance): what it gives has to be
+// multiplied by that, along the ray going from p in the direction L over the distance maxDist.
+vec3 sampleSun(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0, out vec3 L, out float maxDist) {{
     vec3 sunDir = sunDirection();
+    L = sunDir;
+    maxDist = max_dist;
     if (sunDir.z < 0) return vec3(0.0); // exit early at night
     vec3 radiance = sunColor(sunDir) * sun_intensity;
     float NdotL = dot(N, sunDir);
@@ -244,7 +285,7 @@ vec3 sampleSun(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
         return vec3(0.0);
     }}
     vec3 brdf = evalBRDF(mat, N, V, sunDir, F0);
-    if (dot(brdf, brdf) == 0.0 || !unoccluded(p, sunDir, max_dist)) {{
+    if (dot(brdf, brdf) == 0.0) {{
         return vec3(0.0);
     }}
     return brdf * radiance * NdotL;
@@ -287,7 +328,10 @@ int lightAt(vec3 p) {{
 // The result is weighted against the chance that a ray bouncing off the surface hits that light by itself
 // (multiple importance sampling, the other half is in raymarch), so sampling the lights is not
 // wasted on glossy surfaces. p is the shading point, already nudged out of the surface.
-vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
+// Like sampleSun, the visibility is left to the caller (it only lets one shadow ray be in the shader)
+vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0, out vec3 shadowDir, out float shadowDist) {{
+    shadowDir = vec3(0.0, 1.0, 0.0);
+    shadowDist = 0.0;
 #if NUM_LIGHTS > 0
     float total = lightWeightsSum(p);
     if (total <= 0.0) {{
@@ -355,9 +399,8 @@ vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0) {{
     if (dot(brdf, brdf) == 0.0) {{
         return vec3(0.0);
     }}
-    if (!unoccluded(p, L, dist - NUDGE_AFTER_BOUNCE * 2.0)) {{
-        return vec3(0.0);
-    }}
+    shadowDir = L;
+    shadowDist = dist - NUDGE_AFTER_BOUNCE * 2.0;
 
     // Dividing by the probability of picking this light
     return brdf * emission * NdotL * geometry / pLight * misWeight;
@@ -524,8 +567,17 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
 
             // Direct illumination from a random light
             vec3 shadingPoint = col.hitPoint + N * NUDGE_AFTER_BOUNCE;
-            radiance += throughput * sampleDirectLight(mat, N, V, shadingPoint, F0);
-            radiance += throughput * sampleSun(mat, N, V, shadingPoint, F0);
+            // The light and the sun, each with a shadow ray (one loop, so that the shadow ray is only once in the shader)
+            vec3 shadowDirs[2];
+            float shadowDists[2];
+            vec3 direct[2];
+            direct[0] = sampleDirectLight(mat, N, V, shadingPoint, F0, shadowDirs[0], shadowDists[0]);
+            direct[1] = sampleSun(mat, N, V, shadingPoint, F0, shadowDirs[1], shadowDists[1]);
+            for (int k = 0; k < 2; k++) {{
+                if (dot(direct[k], direct[k]) > 0.0) {{
+                    radiance += throughput * direct[k] * lightTransmittance(shadingPoint, shadowDirs[k], shadowDists[k]);
+                }}
+            }}
             sampledLights = true;
             previousPoint = shadingPoint;
             previousPdf = max(dot(N, newDir), 1.0e-4) / PI;

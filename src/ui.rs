@@ -916,7 +916,7 @@ fn timed_source(source: &str) -> Result<String> {
     anyhow::ensure!(rest.contains("void main()"), "the shader has no main");
     Ok(format!(
         "{version}\n#extension GL_ARB_shader_clock : require{}\n{TIMED_MAIN}",
-        rest.replacen("void main()", "void timed_main()", 1)
+        rest.replace("void main()", "void timed_main()")
     ))
 }
 

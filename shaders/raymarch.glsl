@@ -83,7 +83,9 @@ float objectDistance(int object, vec3 ray) {{
 // A normal function per object
 {normal_functions}
 
-CollisionInfo getCollision(vec3 ray, vec3 rd) {{
+// The material and the normal of the closest object (the normal only when withNormal is set, it is not
+// needed to know what a ray went through)
+CollisionInfo getCollision(vec3 ray, vec3 rd, bool withNormal) {{
     CollisionInfo collisionInfo;
 
     // Default values if we miss everything
@@ -124,15 +126,20 @@ float sdf_scene_bounded(vec3 ray) {{
     if (sdfGridCandidates(ray, candidates)) {{
         return sdfEvalCandidates(ray, candidates);
     }}
+#if SDF_GRID && SDF_GRID_OUTSIDE_EMPTY
+    // Outside of the grid, which is padded around the objects: nothing is closer than the grid (and a little more)
+    return max(grid, SDF_GRID_CELL);
+#else
     return {scene_bounded_sdf};
+#endif
 }}
 
-// Marches from ro along rd (normalized) until a surface is hit, giving up after maxSteps steps or max_dist.
+// Marches from ro along rd (normalized) until a surface is hit, giving up after maxSteps steps or maxDistance.
 // Inside of a transparent material the SDF is negative, so we march on its opposite. The normal of the
 // collision always faces the ray, whichever side of the surface it comes from.
 // On a miss, only collision.travelled and collision.steps are meaningful (travelled >= max_dist when the ray
 // left the scene, otherwise it ran out of steps).
-bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo collision) {{
+bool castRayLimited(vec3 ro, vec3 rd, bool inside, int maxSteps, float maxDistance, bool withNormal, out CollisionInfo collision) {{
     float total_dist = 0.0;
     // The distance of the previous step, and how far it went (more than that distance while relaxed)
     float prevDist = 0.0;
@@ -154,9 +161,11 @@ bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo coll
         }}
 
         if (dist <= SURF_DIST) {{
-            collision = getCollision(p, rd);
+            collision = getCollision(p, rd, withNormal);
             collision.hit = true;
-            if (inside) {{
+            // Facing the ray: from inside of a transparent material its own surface is seen from the back, but
+            // an opaque object it contains is seen from the front
+            if (dot(collision.surfaceNormal, rd) > 0.0) {{
                 collision.surfaceNormal = -collision.surfaceNormal;
             }}
             collision.travelled = total_dist;
@@ -168,7 +177,7 @@ bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo coll
         stepLength = dist * omega;
         total_dist += stepLength;
 
-        if (total_dist >= max_dist) {{
+        if (total_dist >= maxDistance) {{
             break;
         }}
     }}
@@ -180,6 +189,10 @@ bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo coll
     collision.travelled = total_dist;
     collision.steps = i;
     return false;
+}}
+
+bool castRay(vec3 ro, vec3 rd, bool inside, int maxSteps, out CollisionInfo collision) {{
+    return castRayLimited(ro, rd, inside, maxSteps, max_dist, true, collision);
 }}
 
 // Is there nothing between ro and the point at distance maxDist along rd (normalized)

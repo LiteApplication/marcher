@@ -935,8 +935,9 @@ mod tests {
         ] {
             let code = normal_code(source);
             assert!(code.contains("grad_"), "{source}: {code}");
+            // the estimation is only there for the points where the gradient is 0 (inside of a shape)
             assert!(
-                !code.contains("NORMAL_CALCULATION_VECTOR"),
+                code.contains("? g / l : ") && code.contains("_estimated(start)"),
                 "{source}: {code}"
             );
         }
