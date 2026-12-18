@@ -37,7 +37,10 @@ uniform float light_power;
 #ifdef PRIMARY_PASS
 out uvec4 color;
 #else
-out vec4 color;
+layout(location = 0) out vec4 color;
+// What the first hit of the camera rays looks like, for the denoiser (see denoise.glsl):
+// its normal (zero when nothing is hit) and the distance from the camera to it
+layout(location = 1) out vec4 guide_out;
 #endif
 // Is the first hit of the rays read from primary_cache instead of being marched
 uniform int use_primary_cache;
@@ -378,7 +381,9 @@ bool unpackPrimary(uvec4 data, vec3 rd, out CollisionInfo col) {{
 
 // taken straight from wikipedia.
 // When cachedFirst is set, first is the result of the first castRay (the one from the camera).
-vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first) {{
+// Also gives the normal and distance of the first hit in guide.
+vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 guide) {{
+    guide = vec4(0.0, 0.0, 0.0, max_dist);
     vec3 throughput = vec3(1.0);
     vec3 radiance = vec3(0.0);
     // Is the ray travelling inside of a transparent material
@@ -395,6 +400,9 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first) {{
             hit = first.hit;
         }} else {{
             hit = castRay(ro, rd, inside, max_steps, col);
+        }}
+        if (bounce == 0 && hit) {{
+            guide = vec4(col.surfaceNormal, length(col.hitPoint - ro));
         }}
 
         if (!hit) {{
@@ -501,9 +509,11 @@ void main() {{
     rngState = pcgHash(pixelIndex) ^ (pcgHash(seed_time));
 
     vec3 total_radiance = vec3(0.0);
+    vec4 total_guide = vec4(0.0);
 
     for (int s = 0; s < num_rays; s++) {{
         vec2 jitter;
+        vec4 guide;
         bool cached = false;
         CollisionInfo first;
         vec3 ray_origin = camera_position;
@@ -515,14 +525,16 @@ void main() {{
             vec3 ray_direction = cameraRayDirection(gl_FragCoord.xy + jitter);
             uvec4 data = texelFetch(primary_cache, ivec2(gl_FragCoord.x, gl_FragCoord.y + float(layer) * screen_size.y), 0);
             unpackPrimary(data, ray_direction, first);
-            total_radiance += raymarch(ray_origin, ray_direction, true, first);
+            total_radiance += raymarch(ray_origin, ray_direction, true, first, guide);
+            total_guide += guide;
             continue;
         }}
 #endif
         jitter = vec2(randomFloat() - 0.5, randomFloat() - 0.5);
         vec3 ray_direction = cameraRayDirection(gl_FragCoord.xy + jitter);
 
-        total_radiance += raymarch(ray_origin, ray_direction, false, first);
+        total_radiance += raymarch(ray_origin, ray_direction, false, first, guide);
+        total_guide += guide;
     }}
 
     vec3 col = total_radiance / float(num_rays);
@@ -532,5 +544,6 @@ void main() {{
     col = pow(col, vec3(1.0 / 2.2));
 
     color = vec4(col, 1.0);
+    guide_out = total_guide / float(num_rays);
 }}
 #endif

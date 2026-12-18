@@ -29,7 +29,10 @@ use crate::{
     ui::{
         camera::MovementDirection,
         fps::{Benchmark, FpsCounter},
-        settings::{Setting, WithSettings, accumulates, apply_overrides, settings_for},
+        settings::{
+            Setting, WithSettings, accumulates, apply_overrides, float_setting, int_setting,
+            settings_for,
+        },
     },
 };
 
@@ -41,6 +44,12 @@ const PRIMARY_LAYERS: u32 = 8;
 /// The view must be the same for that many frames before the first hits are cached, filling the cache costs
 /// more than a frame
 const FRAMES_BEFORE_CACHING: u32 = 2;
+
+struct DenoiseTargets {
+    guide: glium::Texture2d,
+    ping: glium::Texture2d,
+    pong: glium::Texture2d,
+}
 
 pub(crate) struct Application {
     window: Window,
@@ -61,6 +70,11 @@ pub(crate) struct Application {
     /// The view of the previous frame, and for how many frames it hasn't changed
     last_view: Option<(usize, [f32; 3], [f32; 2], [f32; 2])>,
     still_frames: u32,
+    /// Filters the noise of the path tracer, see `shaders/denoise.glsl`
+    denoise_program: glium::Program,
+    /// What the denoiser needs, made when it is used: the normals and distances of the first hits,
+    /// and two textures to alternate between while filtering
+    denoise_targets: Option<DenoiseTargets>,
     /// Set by the button of the menu, the heatmap is rendered after the next frame
     heatmap_requested: bool,
     current_shader: usize,
@@ -199,6 +213,14 @@ impl Application {
         let renderer = imgui_glium_renderer::Renderer::new(&mut imgui, &display)
             .context("could not create the imgui renderer")?;
 
+        let denoise_program = glium::Program::from_source(
+            &display,
+            include_str!("../shaders/vertex.glsl"),
+            include_str!("../shaders/denoise.glsl"),
+            None,
+        )
+        .context("could not compile the denoiser")?;
+
         Ok(Application {
             window,
             display,
@@ -207,6 +229,8 @@ impl Application {
             sources,
             sdf_grid,
             primary_programs,
+            denoise_program,
+            denoise_targets: None,
             primary_cache: None,
             primary_view: None,
             last_view: None,
@@ -402,6 +426,36 @@ impl Application {
 
         let accumulating =
             self.average.is_some() && accumulates(self.shaders[self.current_shader].0);
+        // The denoiser filters the output of the path tracer, which then goes to textures instead of the screen
+        let denoise_passes = if self.shaders[self.current_shader].0 == "path_tracing" {
+            int_setting(&self.shaders[self.current_shader].2, "denoise_passes").unwrap_or(0)
+        } else {
+            0
+        };
+        let denoising = denoise_passes > 0;
+        let resized = self
+            .accum
+            .as_ref()
+            .is_none_or(|t| t.dimensions() != (width, height));
+        if (accumulating || denoising) && resized {
+            let display = &self.display;
+            let texture = || {
+                glium::Texture2d::empty_with_format(
+                    display,
+                    glium::texture::UncompressedFloatFormat::F32F32F32F32,
+                    glium::texture::MipmapsOption::NoMipmap,
+                    width,
+                    height,
+                )
+                .context("unable to create a texture of the denoiser")
+            };
+            self.accum = Some(texture()?);
+            self.denoise_targets = Some(DenoiseTargets {
+                guide: texture()?,
+                ping: texture()?,
+                pong: texture()?,
+            });
+        }
         if accumulating {
             // Start a new average when what is seen changes
             let view = (
@@ -409,22 +463,6 @@ impl Application {
                 self.camera.get_position(),
                 self.camera.get_rotation(),
             );
-            let resized = self
-                .accum
-                .as_ref()
-                .is_none_or(|t| t.dimensions() != (width, height));
-            if resized {
-                self.accum = Some(
-                    glium::Texture2d::empty_with_format(
-                        &self.display,
-                        glium::texture::UncompressedFloatFormat::F32F32F32F32,
-                        glium::texture::MipmapsOption::NoMipmap,
-                        width,
-                        height,
-                    )
-                    .context("unable to create the averaging texture")?,
-                );
-            }
             let settings_changed = std::mem::take(&mut self.settings_changed);
             if resized || settings_changed || self.accum_view != Some(view) {
                 self.accum_count = 0;
@@ -432,6 +470,9 @@ impl Application {
                 // Cleared, as the first frame is blended with what is there
                 if let Some(accum) = &self.accum {
                     accum.as_surface().clear_color(0.0, 0.0, 0.0, 1.0);
+                }
+                if let Some(targets) = &self.denoise_targets {
+                    targets.guide.as_surface().clear_color(0.0, 0.0, 0.0, 1.0);
                 }
             }
             self.accum_count = self.accum_count.saturating_add(1);
@@ -526,7 +567,66 @@ impl Application {
             primary: cache,
         };
         let primitives = glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList);
-        if let (true, Some(accum)) = (accumulating, &self.accum) {
+        if let (true, Some(accum), Some(targets)) = (denoising, &self.accum, &self.denoise_targets) {
+            // The path tracer gives its color and what the first hits look like
+            let mut params = glium::DrawParameters::default();
+            if accumulating {
+                let blending = glium::BlendingFunction::Addition {
+                    source: glium::LinearBlendingFactor::ConstantAlpha,
+                    destination: glium::LinearBlendingFactor::OneMinusConstantAlpha,
+                };
+                params.blend = glium::Blend {
+                    color: blending,
+                    alpha: blending,
+                    constant_value: (0.0, 0.0, 0.0, 1.0 / self.accum_count as f32),
+                };
+            }
+            glium::framebuffer::MultiOutputFrameBuffer::new(
+                &self.display,
+                [("color", accum), ("guide_out", &targets.guide)],
+            )
+            .context("unable to draw to the textures of the denoiser")?
+            .draw(&self.vertex_buffer, primitives, program, &uniforms, &params)
+            .context("unable to draw the frame")
+            .unwrap();
+            // Then each pass reads the previous one, and the last one draws on the screen
+            let frames = if accumulating { self.accum_count as f32 } else { 1.0 };
+            let strength = float_setting(settings, "denoise_strength").unwrap_or(1.0);
+            let mut source = accum;
+            for pass in 0..denoise_passes {
+                fn sampler(texture: &glium::Texture2d) -> glium::uniforms::Sampler<'_, glium::Texture2d> {
+                    texture
+                        .sampled()
+                        .magnify_filter(glium::uniforms::MagnifySamplerFilter::Nearest)
+                        .minify_filter(glium::uniforms::MinifySamplerFilter::Nearest)
+                }
+                let pass_uniforms = uniform! {
+                    noisy: sampler(source),
+                    guide: sampler(&targets.guide),
+                    step_size: 1i32 << pass,
+                    iteration: pass,
+                    frames: frames,
+                    denoise_strength: strength,
+                    screen_size: screen_size,
+                    camera_position: self.camera.get_position(),
+                    camera_rotation_mat: self.camera.get_rotation_matrix()
+                };
+                if pass == denoise_passes - 1 {
+                    frame
+                        .draw(&self.vertex_buffer, primitives, &self.denoise_program, &pass_uniforms, &Default::default())
+                        .context("unable to denoise the frame")
+                        .unwrap();
+                } else {
+                    let destination = if pass % 2 == 0 { &targets.ping } else { &targets.pong };
+                    destination
+                        .as_surface()
+                        .draw(&self.vertex_buffer, primitives, &self.denoise_program, &pass_uniforms, &Default::default())
+                        .context("unable to denoise the frame")
+                        .unwrap();
+                    source = destination;
+                }
+            }
+        } else if let (true, Some(accum)) = (accumulating, &self.accum) {
             // Blending with a weight of 1/n makes the texture the average of the n frames drawn so far
             let blending = glium::BlendingFunction::Addition {
                 source: glium::LinearBlendingFactor::ConstantAlpha,

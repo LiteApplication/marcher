@@ -99,6 +99,22 @@ impl Setting {
     }
 }
 
+/// The value of the integer setting with that name
+pub fn int_setting(settings: &[Setting], name: &str) -> Option<i32> {
+    settings.iter().find_map(|s| match s {
+        Setting::Int { name: n, value, .. } if *n == name => Some(*value),
+        _ => None,
+    })
+}
+
+/// The value of the float setting with that name
+pub fn float_setting(settings: &[Setting], name: &str) -> Option<f32> {
+    settings.iter().find_map(|s| match s {
+        Setting::Float { name: n, value, .. } if *n == name => Some(*value),
+        _ => None,
+    })
+}
+
 /// Whether the shader's output is random from frame to frame, so that frames can be averaged together
 pub fn accumulates(shader: &str) -> bool {
     shader == "path_tracing"
@@ -197,6 +213,18 @@ pub fn settings_for(shader: &str) -> Vec<Setting> {
             max_dist,
             max_reflection(50),
             num_rays(1, 128),
+            // The number of passes of the denoiser (0 turns it off), each one reaching twice as far as the previous
+            Setting::Int {
+                name: "denoise_passes",
+                value: 5,
+                range: (0, 8),
+            },
+            // Scales how different the colors can be and still be blurred together
+            Setting::Float {
+                name: "denoise_strength",
+                value: 4.0,
+                range: (0.0, 10.0),
+            },
             Setting::Float {
                 name: "light_power",
                 value: 1.0,
