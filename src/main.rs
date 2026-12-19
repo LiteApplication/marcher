@@ -39,6 +39,9 @@ struct Args {
     /// Save the shader code to this file, then exit
     #[arg(long, value_name = "FS_OUPUT")]
     fragment_shader_output: Option<path::PathBuf>,
+    /// Size of the window in pixels (and of the screenshot), e.g. `--size 1920 1080`
+    #[arg(long, num_args = 2, value_names = ["WIDTH", "HEIGHT"])]
+    size: Option<Vec<u32>>,
     /// Fragment shader to start with (depth, normal, pbr, pbr_lights, path_tracing). With
     /// `--shader-file` it is the shader whose settings (`max_steps`...) the loaded file uses.
     #[arg(long, default_value = "pbr_lights")]
@@ -119,6 +122,7 @@ fn main() -> Result<()> {
         args.benchmark,
         &args.settings,
         args.average,
+        args.size.as_deref().map(|s| (s[0], s[1])),
     )
     .expect("could not initialise app");
     event_loop

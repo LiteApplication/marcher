@@ -31,10 +31,19 @@ vec3 positionOf(ivec2 pixel, float distance) {
     return camera_position + camera_rotation_mat * normalize(vec3(uv, -1.0)) * distance;
 }
 
+// A single infinite or NaN sample (a path that hit a small bright light) would turn into NaN once multiplied by a
+// weight of 0, and spread to the whole image, so those are dropped and the huge ones are capped
+vec3 sane(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) {
+        return vec3(0.0);
+    }
+    return min(c, vec3(30.0));
+}
+
 void main() {
     ivec2 size = ivec2(screen_size);
     ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 centerColor = texelFetch(noisy, p, 0).rgb;
+    vec3 centerColor = sane(texelFetch(noisy, p, 0).rgb);
     vec4 centerGuide = texelFetch(guide, p, 0);
     float centerLength = length(centerGuide.xyz);
     bool centerSky = centerLength < 0.5;
@@ -54,7 +63,7 @@ void main() {
                 continue;
             }
             float weight = KERNEL[abs(dx)] * KERNEL[abs(dy)];
-            vec3 c = texelFetch(noisy, q, 0).rgb;
+            vec3 c = sane(texelFetch(noisy, q, 0).rgb);
             if (dx != 0 || dy != 0) {
                 vec4 g = texelFetch(guide, q, 0);
                 float l = length(g.xyz);

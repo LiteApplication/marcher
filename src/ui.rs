@@ -44,6 +44,9 @@ const PRIMARY_LAYERS: u32 = 8;
 /// The view must be the same for that many frames before the first hits are cached, filling the cache costs
 /// more than a frame
 const FRAMES_BEFORE_CACHING: u32 = 2;
+/// Above this many pixels the cache of the first hits comes out corrupted on some drivers (seen at 1920x800 and up
+/// on an NVIDIA MX250), so the first hits are marched every frame instead
+const MAX_CACHED_PIXELS: u32 = 1_500_000;
 
 struct DenoiseTargets {
     guide: glium::Texture2d,
@@ -123,11 +126,15 @@ impl Application {
         benchmark: Option<f32>,
         setting_overrides: &[(String, String)],
         average: Option<u32>,
+        size: Option<(u32, u32)>,
     ) -> Result<Application> {
         //let (window, display) =
         //    glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
-        let (window, display) =
-            glium::backend::glutin::SimpleWindowBuilder::new().build(event_loop);
+        let mut window_builder = glium::backend::glutin::SimpleWindowBuilder::new();
+        if let Some((width, height)) = size {
+            window_builder = window_builder.with_inner_size(width, height);
+        }
+        let (window, display) = window_builder.build(event_loop);
         println!(
             "Using GPU: {} (OpenGL {})",
             display.get_opengl_renderer_string(),
@@ -499,6 +506,7 @@ impl Application {
         if let Some(pass) = &self.primary_programs[self.current_shader]
             && self.primary_view != Some(view)
             && self.still_frames >= FRAMES_BEFORE_CACHING
+            && width * height <= MAX_CACHED_PIXELS
         {
             let settings = &self.shaders[self.current_shader].2;
             let size = (width, height * PRIMARY_LAYERS);
@@ -567,6 +575,7 @@ impl Application {
             primary: cache,
         };
         let primitives = glium::index::NoIndices(glium::index::PrimitiveType::TrianglesList);
+        let mut shot_texture: Option<glium::Texture2d> = None;
         if let (true, Some(accum), Some(targets)) = (denoising, &self.accum, &self.denoise_targets) {
             // The path tracer gives its color and what the first hits look like
             let mut params = glium::DrawParameters::default();
@@ -581,14 +590,39 @@ impl Application {
                     constant_value: (0.0, 0.0, 0.0, 1.0 / self.accum_count as f32),
                 };
             }
-            glium::framebuffer::MultiOutputFrameBuffer::new(
-                &self.display,
-                [("color", accum), ("guide_out", &targets.guide)],
-            )
-            .context("unable to draw to the textures of the denoiser")?
-            .draw(&self.vertex_buffer, primitives, program, &uniforms, &params)
-            .context("unable to draw the frame")
-            .unwrap();
+            // The two textures are drawn one after the other, in bands that are waited for: at high resolutions the driver kills
+            // a draw that takes too long (the image then stays black), and drawing to both at once makes it longer
+            let mut color_target = glium::framebuffer::MultiOutputFrameBuffer::new(&self.display, [("color", accum)])
+                .context("unable to draw to the textures of the denoiser")?;
+            const BANDS: u32 = 16;
+            for band in 0..BANDS {
+                let bottom = height * band / BANDS;
+                let top = height * (band + 1) / BANDS;
+                params.scissor = Some(glium::Rect { left: 0, bottom, width, height: top - bottom });
+                color_target
+                    .draw(&self.vertex_buffer, primitives, program, &uniforms, &params)
+                    .context("unable to draw the frame")
+                    .unwrap();
+                self.display.finish();
+            }
+            if !accumulating || self.accum_count <= 1 {
+                let mut guide_target =
+                    glium::framebuffer::MultiOutputFrameBuffer::new(&self.display, [("guide_out", &targets.guide)])
+                        .context("unable to draw to the textures of the denoiser")?;
+                for band in 0..BANDS {
+                    let bottom = height * band / BANDS;
+                    let top = height * (band + 1) / BANDS;
+                    let band_params = glium::DrawParameters {
+                        scissor: Some(glium::Rect { left: 0, bottom, width, height: top - bottom }),
+                        ..Default::default()
+                    };
+                    guide_target
+                        .draw(&self.vertex_buffer, primitives, program, &uniforms, &band_params)
+                        .context("unable to draw the guide")
+                        .unwrap();
+                    self.display.finish();
+                }
+            }
             // Then each pass reads the previous one, and the last one draws on the screen
             let frames = if accumulating { self.accum_count as f32 } else { 1.0 };
             let strength = float_setting(settings, "denoise_strength").unwrap_or(1.0);
@@ -612,10 +646,23 @@ impl Application {
                     camera_rotation_mat: self.camera.get_rotation_matrix()
                 };
                 if pass == denoise_passes - 1 {
-                    frame
-                        .draw(&self.vertex_buffer, primitives, &self.denoise_program, &pass_uniforms, &Default::default())
-                        .context("unable to denoise the frame")
-                        .unwrap();
+                    // A screenshot is read from a texture: the window can't be relied on for it (hidden or covered, it may hold garbage)
+                    if self.screenshot.is_some() && !(accumulating && self.accum_count < self.average.unwrap_or(1)) {
+                        let texture = glium::Texture2d::empty(&self.display, width, height)
+                            .context("unable to create the screenshot texture")?;
+                        texture
+                            .as_surface()
+                            .draw(&self.vertex_buffer, primitives, &self.denoise_program, &pass_uniforms, &Default::default())
+                            .context("unable to denoise the frame")
+                            .unwrap();
+                        texture.as_surface().fill(&frame, glium::uniforms::MagnifySamplerFilter::Nearest);
+                        shot_texture = Some(texture);
+                    } else {
+                        frame
+                            .draw(&self.vertex_buffer, primitives, &self.denoise_program, &pass_uniforms, &Default::default())
+                            .context("unable to denoise the frame")
+                            .unwrap();
+                    }
                 } else {
                     let destination = if pass % 2 == 0 { &targets.ping } else { &targets.pong };
                     destination
@@ -708,7 +755,14 @@ impl Application {
         // With `--average`, the screenshot waits for the requested number of frames
         let averaging = accumulating && self.accum_count < self.average.unwrap_or(1);
         let screenshot = match self.screenshot.take_if(|_| !averaging) {
-            Some(path) => Some((path, self.capture(&frame, width, height)?)),
+            Some(path) => Some((path, match &shot_texture {
+                Some(texture) => {
+                    let raw: glium::texture::RawImage2d<'_, u8> = texture.read();
+                    image::ImageBuffer::from_raw(raw.width, raw.height, raw.data.into_owned())
+                        .context("screenshot size does not match its dimensions")?
+                }
+                None => self.capture(&frame, width, height)?,
+            })),
             None => None,
         };
 
