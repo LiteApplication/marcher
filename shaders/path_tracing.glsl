@@ -98,19 +98,6 @@ vec3 cosineWeightedSample(vec3 N) {{
     return normalize(tangent * x + bitangent * y + N * z);
 }}
 
-// Normal of a random microfacet, the rougher the surface the further it can be from N.
-// Used to scatter the rays going through or bouncing off rough glass.
-vec3 roughNormal(vec3 N, float roughness, vec3 rd) {{
-    float alpha = roughness * roughness;
-    vec3 Nm = normalize(mix(N, cosineWeightedSample(N), alpha));
-    // A microfacet facing away from the ray can't be hit
-    return dot(rd, Nm) < 0.0 ? Nm : N;
-}}
-
-
-
-
-
 // Shamelessly yoinked from https://learnopengl.com/PBR/Lighting
 // ----------------------------------------------------------------------------
 float DistributionGGX(vec3 N, vec3 H, float roughness)
@@ -127,25 +114,20 @@ float DistributionGGX(vec3 N, vec3 H, float roughness)
     return nom / denom;
 }}
 
-float GeometrySchlickGGX(float NdotV, float roughness)
-{{
-    float r = (roughness + 1.0);
-    float k = (r*r) / 8.0;
-
-    float nom   = NdotV;
-    float denom = NdotV * (1.0 - k) + k;
-
-    return nom / denom;
+// The exact Smith masking-shadowing of GGX is written with this, c being the cosine between the normal and
+// one of the directions
+float smithRoot(float c, float a2) {{
+    return sqrt(a2 + (1.0 - a2) * c * c);
 }}
 
-float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
-{{
-    float NdotV = max(dot(N, V), 0.0);
-    float NdotL = max(dot(N, L), 0.0);
-    float ggx2 = GeometrySchlickGGX(NdotV, roughness);
-    float ggx1 = GeometrySchlickGGX(NdotL, roughness);
-
-    return ggx1 * ggx2;
+// Share of the microfacets seen along V that are also seen along L (G2 / G1(V), height correlated), L being
+// on either side of the surface. It is the weight of a direction sampled with ggxNormal.
+float smithShadowing(vec3 N, vec3 V, vec3 L, float roughness) {{
+    float a2 = pow(roughness, 4.0);
+    float NdotV = max(dot(N, V), 1.0e-4);
+    float NdotL = max(abs(dot(N, L)), 1.0e-4);
+    float rootV = smithRoot(NdotV, a2);
+    return NdotL * (NdotV + rootV) / (NdotL * rootV + NdotV * smithRoot(NdotL, a2));
 }}
 
 // Reflectance of a dielectric at normal incidence, from its index of refraction (air being 1.0)
@@ -185,12 +167,12 @@ vec3 evalBRDF(Material mat, vec3 N, vec3 V, vec3 L, vec3 F0) {{
     }}
 
     float NDF = DistributionGGX(N, H, mat.roughness);
-    float G   = GeometrySmith(N, V, L, mat.roughness);
     vec3 F    = fresnelSchlick(clamp(dot(H, V), 0.0, 1.0), F0);
+    // G2 / (4 NdotV NdotL), with the height correlated Smith G2
+    float a2 = pow(mat.roughness, 4.0);
+    float visibility = 0.5 / (NdotL * smithRoot(NdotV, a2) + NdotV * smithRoot(NdotL, a2));
 
-    vec3 numerator = NDF * G * F;
-    float denominator = 4.0 * NdotV * NdotL + 0.0001;
-    vec3 specular = numerator / denominator;
+    vec3 specular = NDF * visibility * F;
 
     vec3 kS = F;
     vec3 kD = (vec3(1.0) - kS) * (1.0 - mat.metallic);
@@ -216,10 +198,11 @@ float specularProbability(Material mat, vec3 N, vec3 V, vec3 F0) {{
     return clamp(specular / (specular + diffuse), 0.1, 0.9);
 }}
 
-// Direction of a bounce in the specular lobe: V reflected on a microfacet picked among the ones that V can
-// see (Heitz 2018, Sampling the GGX Distribution of Visible Normals). It can point below the surface.
-vec3 ggxSample(vec3 N, vec3 V, float roughness) {{
-    float alpha = roughness * roughness;
+// Normal of a random microfacet, picked among the ones that V can see (Heitz 2018, Sampling the GGX
+// Distribution of Visible Normals). The rougher the surface the further it can be from N.
+vec3 ggxNormal(vec3 N, vec3 V, float roughness) {{
+    // Not exactly 0, which would make some of the samples NaN
+    float alpha = max(roughness * roughness, 1.0e-4);
     vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
     vec3 tangent = normalize(cross(up, N));
     vec3 bitangent = cross(N, tangent);
@@ -239,7 +222,7 @@ vec3 ggxSample(vec3 N, vec3 V, float roughness) {{
 
     // Unstretched, then back in the world
     vec3 H = normalize(vec3(alpha * Nh.xy, max(0.0, Nh.z)));
-    return reflect(-V, tangent * H.x + bitangent * H.y + N * H.z);
+    return tangent * H.x + bitangent * H.y + N * H.z;
 }}
 
 // Density, over the solid angle, of a bounce off an opaque surface going towards L
@@ -248,12 +231,11 @@ float bouncePdf(Material mat, vec3 N, vec3 V, vec3 L, vec3 F0) {{
     if (NdotL <= 0.0) {{
         return 0.0;
     }}
-    float alpha = mat.roughness * mat.roughness;
-    float a2 = alpha * alpha;
+    float a2 = pow(mat.roughness, 4.0);
     float NdotV = max(dot(N, V), 1.0e-4);
     // D * G1(V) / (4 NdotV), with the exact Smith masking G1 of GGX
     float specular = DistributionGGX(N, normalize(V + L), mat.roughness)
-        / (2.0 * (NdotV + sqrt(a2 + (1.0 - a2) * NdotV * NdotV)));
+        / (2.0 * (NdotV + smithRoot(NdotV, a2)));
     return mix(NdotL / PI, specular, specularProbability(mat, N, V, F0));
 }}
 
@@ -591,27 +573,28 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
             // 2. Transparent surface: reflect or refract, picked with a probability equal to the Fresnel
             // reflectance, so neither branch needs to be weighted
             // Rough glass scatters the rays, using a random microfacet normal
-            vec3 Nm = roughNormal(N, mat.roughness, rd);
+            vec3 V = -rd;
+            vec3 Nm = ggxNormal(N, V, mat.roughness);
             vec3 refractDir;
             float F = dielectricFresnel(rd, Nm, mat.ior, inside, refractDir);
-            if (F < 1.0 && dot(refractDir, N) >= 0.0) {{
-                // the microfacet sent it the wrong way
-                Nm = N;
-                F = dielectricFresnel(rd, N, mat.ior, inside, refractDir);
-            }}
             if (randomFloat() < F) {{
                 if (inside && ++internalBounces > MAX_INTERNAL_BOUNCES) {{
                     break;
                 }}
                 vec3 reflectDir = reflect(rd, Nm);
+                // Blocked by another microfacet
                 if (dot(reflectDir, N) <= 0.0) {{
-                    reflectDir = reflect(rd, N);
+                    break;
                 }}
+                throughput *= smithShadowing(N, V, reflectDir, mat.roughness);
                 ro = col.hitPoint + N * NUDGE_AFTER_BOUNCE;
                 rd = reflectDir;
             }} else {{
+                if (dot(refractDir, N) >= 0.0) {{
+                    break;
+                }}
                 // The material tints the light going through it
-                throughput *= mat.albedo;
+                throughput *= mat.albedo * smithShadowing(N, V, refractDir, mat.roughness);
                 // Cross the surface, further than a bounce would so we don't hit it again
                 ro = col.hitPoint - N * NUDGE_AFTER_REFRACT;
                 rd = refractDir;
@@ -623,7 +606,7 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
             vec3 V = -rd;
             vec3 F0 = mix(vec3(iorToF0(mat.ior)), mat.albedo, mat.metallic);
             vec3 newDir = randomFloat() < specularProbability(mat, N, V, F0)
-                ? ggxSample(N, V, mat.roughness)
+                ? reflect(-V, ggxNormal(N, V, mat.roughness))
                 : cosineWeightedSample(N);
             float pdf = bouncePdf(mat, N, V, newDir, F0);
 
