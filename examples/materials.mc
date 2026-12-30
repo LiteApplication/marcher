@@ -106,6 +106,16 @@ material BlueLamp {
     emission: (1.0, 2.0, 10.0),
 }
 
+material RedLamp {
+    albedo: (1.0, 0.195, 0.195),
+    metallic: 0.0,
+    roughness: 1.0,
+    ior: 1.0,
+    transmission: 0.0,
+    emission: (10.0, 2.0, 1.0),
+}
+
+
 material Wood {
     albedo: (0.62, 0.45, 0.3),
     metallic: 0.0,

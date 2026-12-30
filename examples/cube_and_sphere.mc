@@ -35,6 +35,9 @@ scene World {
 
     // The lamps are small emissive spheres
     output: Sphere(position: (3, 2, 2), radius: 0.2).material(mat::FireLamp)
+    output: SphereLight(center: (3, 2, 2), radius: 0.2).material(mat::FireLamp)
     output: Sphere(position: (-1, 2, 4), radius: 0.2).material(mat::BlueLamp)
-    output: Sphere(position: (-2, 3, 1), radius: 0.2).material(mat::Lamp)
+    output: SphereLight(center: (-1, 2, 4), radius: 0.2).material(mat::BlueLamp)
+    output: Sphere(position: (-2, 3, 1), radius: 0.2).material(mat::RedLamp)
+    output: SphereLight(center: (-2, 3, 1), radius: 0.2).material(mat::RedLamp)
 }
