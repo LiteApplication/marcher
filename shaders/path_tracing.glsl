@@ -13,6 +13,9 @@
 #define MAX_INTERNAL_BOUNCES 2
 // Rays carrying less light than this are dropped
 #define MIN_RAY_WEIGHT 0.01
+// Smoother opaque surfaces than this are treated as this rough: at 0 the specular lobe is infinitely thin,
+// which its density and the direct illumination can't handle
+#define MIN_ROUGHNESS 0.05
 
 
 // The emissive spheres of the scene, used as lights (NUM_LIGHTS and the LIGHT_* arrays)
@@ -197,6 +200,63 @@ vec3 evalBRDF(Material mat, vec3 N, vec3 V, vec3 L, vec3 F0) {{
 }}
 // ----------------------------------------------------------------------------
 
+// Sampling of the bounces off opaque surfaces: a direction is picked either from the specular (GGX) lobe
+// or from the diffuse (cosine-weighted) one, and weighted by the density of the two mixed together.
+
+// The probability of picking the specular lobe, from how much light each lobe is expected to reflect
+float specularProbability(Material mat, vec3 N, vec3 V, vec3 F0) {{
+    vec3 F = fresnelSchlick(clamp(dot(N, V), 0.0, 1.0), F0);
+    vec3 luminance = vec3(0.2126, 0.7152, 0.0722);
+    float specular = dot(F, luminance);
+    float diffuse = dot((vec3(1.0) - F) * (1.0 - mat.metallic) * mat.albedo, luminance);
+    if (diffuse <= 0.0) {{
+        return 1.0;
+    }}
+    // Neither lobe is left out, so that the weight of a sample stays bounded
+    return clamp(specular / (specular + diffuse), 0.1, 0.9);
+}}
+
+// Direction of a bounce in the specular lobe: V reflected on a microfacet picked among the ones that V can
+// see (Heitz 2018, Sampling the GGX Distribution of Visible Normals). It can point below the surface.
+vec3 ggxSample(vec3 N, vec3 V, float roughness) {{
+    float alpha = roughness * roughness;
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, N));
+    vec3 bitangent = cross(N, tangent);
+
+    // V in the frame of the surface, stretched to the configuration where the microfacets form a hemisphere
+    vec3 Vh = normalize(vec3(alpha * dot(V, tangent), alpha * dot(V, bitangent), max(dot(V, N), 1.0e-4)));
+    float len2 = dot(Vh.xy, Vh.xy);
+    vec3 T1 = len2 > 0.0 ? vec3(-Vh.y, Vh.x, 0.0) / sqrt(len2) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+
+    // Point on the projection of the visible part of the hemisphere
+    float r = sqrt(randomFloat());
+    float phi = 2.0 * PI * randomFloat();
+    float t1 = r * cos(phi);
+    float t2 = mix(sqrt(max(0.0, 1.0 - t1 * t1)), r * sin(phi), 0.5 * (1.0 + Vh.z));
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+
+    // Unstretched, then back in the world
+    vec3 H = normalize(vec3(alpha * Nh.xy, max(0.0, Nh.z)));
+    return reflect(-V, tangent * H.x + bitangent * H.y + N * H.z);
+}}
+
+// Density, over the solid angle, of a bounce off an opaque surface going towards L
+float bouncePdf(Material mat, vec3 N, vec3 V, vec3 L, vec3 F0) {{
+    float NdotL = dot(N, L);
+    if (NdotL <= 0.0) {{
+        return 0.0;
+    }}
+    float alpha = mat.roughness * mat.roughness;
+    float a2 = alpha * alpha;
+    float NdotV = max(dot(N, V), 1.0e-4);
+    // D * G1(V) / (4 NdotV), with the exact Smith masking G1 of GGX
+    float specular = DistributionGGX(N, normalize(V + L), mat.roughness)
+        / (2.0 * (NdotV + sqrt(a2 + (1.0 - a2) * NdotV * NdotV)));
+    return mix(NdotL / PI, specular, specularProbability(mat, N, V, F0));
+}}
+
 // Direction pointing towards the sun
 vec3 sunDirection() {{
     float angle = (time_of_day - 6.0) / 24.0 * 2.0 * PI;
@@ -313,7 +373,7 @@ float lightWeightsSum(vec3 p) {{
 #endif
 
 // The index of the light whose surface contains this point, or -1. Their emission is sampled directly
-// after a diffuse bounce, so a ray that hits them then must not count all of it again (see the MIS in raymarch).
+// after an opaque bounce, so a ray that hits them then must not count all of it again (see the MIS in raymarch).
 int lightAt(vec3 p) {{
     for (int i = 0; i < NUM_LIGHTS; i++) {{
         if (LIGHT_RADII[i] > 0.0 && abs(length(p - LIGHT_POSITIONS[i]) - LIGHT_RADII[i]) < SURF_DIST * 4.0) {{
@@ -386,9 +446,9 @@ vec3 sampleDirectLight(Material mat, vec3 N, vec3 V, vec3 p, vec3 F0, out vec3 s
             return vec3(0.0);
         }}
         geometry = cosLight * 4.0 * PI * radius * radius / dist2;
-        // Density over the solid angle of this sample, and of a cosine-weighted bounce going the same way
+        // Density over the solid angle of this sample, and of a bounce going the same way
         float pdfLight = pLight / geometry;
-        float pdfBounce = NdotL / PI;
+        float pdfBounce = bouncePdf(mat, N, V, L, F0);
         misWeight = pdfLight * pdfLight / (pdfLight * pdfLight + pdfBounce * pdfBounce);
     }} else {{
         // A point light, its emission is the intensity
@@ -479,7 +539,7 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
     // Is the ray travelling inside of a transparent material
     bool inside = false;
     int internalBounces = 0;
-    // The last bounce was diffuse, so the lights were sampled directly. Then, where it was and the
+    // The last bounce was off an opaque surface, so the lights were sampled directly. Then, where it was and the
     // density of the direction it took, to weigh the light that the new ray may hit against that sampling
     bool sampledLights = false;
     vec3 previousPoint = ro;
@@ -499,7 +559,7 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
         }}
 
         if (!hit) {{
-            // The sun is sampled directly after a diffuse bounce, so it is only seen by the other rays
+            // The sun is sampled directly after an opaque bounce, so it is only seen by the other rays
             radiance += throughput * skyColor(rd, !sampledLights);
             break;
         }}
@@ -558,12 +618,14 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
                 inside = !inside;
             }}
         }} else {{
-            // 2. Sample new direction via cosine-weighted distribution
+            // 2. Sample new direction from the specular or the diffuse lobe
+            mat.roughness = max(mat.roughness, MIN_ROUGHNESS);
             vec3 V = -rd;
-            vec3 newDir = cosineWeightedSample(N);
-
-            // 3. Update throughput: throughput *= PI * BRDF
             vec3 F0 = mix(vec3(iorToF0(mat.ior)), mat.albedo, mat.metallic);
+            vec3 newDir = randomFloat() < specularProbability(mat, N, V, F0)
+                ? ggxSample(N, V, mat.roughness)
+                : cosineWeightedSample(N);
+            float pdf = bouncePdf(mat, N, V, newDir, F0);
 
             // Direct illumination from a random light
             vec3 shadingPoint = col.hitPoint + N * NUDGE_AFTER_BOUNCE;
@@ -580,10 +642,15 @@ vec3 raymarch(vec3 ro, vec3 rd, bool cachedFirst, CollisionInfo first, out vec4 
             }}
             sampledLights = true;
             previousPoint = shadingPoint;
-            previousPdf = max(dot(N, newDir), 1.0e-4) / PI;
+            previousPdf = pdf;
 
-            vec3 brdf = evalBRDF(mat, N, V, newDir, F0);
-            throughput *= PI * brdf;
+            // The specular lobe can send the ray below the surface, where nothing is reflected
+            if (pdf <= 0.0) {{
+                break;
+            }}
+
+            // 3. Update throughput: throughput *= BRDF * cos / pdf
+            throughput *= evalBRDF(mat, N, V, newDir, F0) * max(dot(N, newDir), 0.0) / pdf;
 
             // 4. Update ray state for the next bounce
             ro = col.hitPoint + N * NUDGE_AFTER_BOUNCE;
